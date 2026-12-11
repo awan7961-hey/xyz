@@ -1,0 +1,49 @@
+{
+  "name": "AWAN-MD",
+  "description": "AWAN-MD WhatsApp multi-user bot (multi-server ready)",
+  "keywords": [
+    "whatsapp",
+    "bot",
+    "awan-md"
+  ],
+  "success_url": "/",
+  "stack": "heroku-24",
+  "env": {
+    "SERVER_ID": {
+      "description": "Is server ka PAKKA naam (srv1, srv2 … srv100). Har Heroku app par ALAG. Ek baar likho, phir kabhi nahi badalna. Manager ki links.json ka id bhi yahi.",
+      "required": true
+    },
+    "MONGODB_URL": {
+      "description": "MongoDB link. SAARE servers par SAME",
+      "required": true
+    },
+    "CONTROL_KEY": {
+      "description": "Follow / react / poll ki secret key. SAARE servers par SAME",
+      "required": true
+    },
+    "MAX_SESSIONS": {
+      "description": "Is server par ek saath kitne users (30-50; basic dyno par 30)",
+      "required": false,
+      "value": "30"
+    },
+    "OWNER_NUMBER": {
+      "description": "Owner ka number country code ke saath (jaise 923001234567)",
+      "required": false
+    },
+    "BOT_NAME": {
+      "description": "Bot ka naam",
+      "required": false,
+      "value": "AWAN-MD"
+    },
+    "PREFIX": {
+      "description": "Commands ka prefix",
+      "required": false,
+      "value": "."
+    }
+  },
+  "buildpacks": [
+    {
+      "url": "heroku/nodejs"
+    }
+  ]
+}
