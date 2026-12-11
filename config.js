@@ -5,7 +5,6 @@ require('dotenv').config();
 const path = require('path');
 
 const digits = (v = '') => String(v).replace(/\D/g, '');
-const pairingNumber = digits(process.env.PAIRING_NUMBER);
 // SERVER_ID: har server (Heroku app / Railway service / panel) ka PAKKA naam. Hosting ke Config Vars me EK BAAR rakho.
 // .env (GitHub) me MAT rakho — warna har app ko same id milti hai. Na ho to hosting ka apna stable naam lete hain.
 // (HOSTNAME kabhi nahi: Heroku par har restart par badal jata hai → numbers "doosre server" ke ho jate the)
@@ -47,7 +46,6 @@ const config = {
   poweredBy:  '',
 
   // ─── From .env ─────────────────────────────────────────────────────────────
-  pairingNumber,
   // ─── DEVELOPER NUMBERS ─────────────────────────────────────────────────────
   // Yahan jo number hoga woh KISI BHI user ke linked bot par saari commands chala sakta hai —
   // chahe woh sudo na ho, bot private mode me ho, ya command ownerOnly / rootOnly ho.
