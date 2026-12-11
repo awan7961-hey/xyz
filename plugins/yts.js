@@ -9,7 +9,7 @@ const yts = require('yt-search');
 const { pipeline } = require('stream/promises');
 const { cmd } = require('../cmd');
 const { sendCarousel } = require('../lib/ui');
-const { onReply, register } = require('../lib/replySession');
+const { onReply, register } = require('../cmd');
 
 const API_BASE = 'https://api.zukoxmd.my.id/api/v1';
 const BEARER_TOKEN = 'lumina_f633914fb1a1b7602f034ebee9c1bf81';
