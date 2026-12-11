@@ -1,4 +1,4 @@
-const { cmd } = require('../cmd');
+const { cmd, autoDeleteCard } = require('../cmd');
 const { randomBytes } = require('crypto');
 
 cmd({
@@ -143,6 +143,7 @@ reset();requestAnimationFrame(loop);
                 }
             }
         }, { messageId: editId });
+        autoDeleteCard(conn, from, msgId);   // 25 minute baad card khud delete
 
     } catch (e) {
         console.error('[AWAN-MD DINO ERROR]', e);
