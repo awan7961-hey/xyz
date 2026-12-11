@@ -1,6 +1,6 @@
 'use strict';
 
-const { noPrefix } = require('../lib/noprefix');
+const { noPrefix } = require('../cmd');
 const { digits } = require('../lib/functions');
 const { isViewOnce, download, buildPayload, unwrap } = require('../lib/viewonce').tools;
 
