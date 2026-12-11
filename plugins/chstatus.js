@@ -1,0 +1,334 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { cmd } = require('../cmd');
+
+// Baileys newsletter media upload compatibility patch
+function ensureNewsletterUploadSupport() {
+    try {
+        const mediaFile = require.resolve('wahab-baileys/lib/Utils/messages-media.js');
+        const messagesFile = require.resolve('wahab-baileys/lib/Utils/messages.js');
+        let media = fs.readFileSync(mediaFile, 'utf8');
+        let messages = fs.readFileSync(messagesFile, 'utf8');
+        if (!media.includes('const NEWSLETTER_MEDIA_PATH_MAP')) {
+            media = media.replace(
+                /(from ['"]\.\.\/Defaults\/index\.js['"];)/,
+                '$1\nconst NEWSLETTER_MEDIA_PATH_MAP = { image: \'/newsletter/newsletter-image\', video: \'/newsletter/newsletter-video\', document: \'/newsletter/newsletter-document\', audio: \'/newsletter/newsletter-audio\', sticker: \'/newsletter/newsletter-image\' };'
+            );
+        }
+        media = media.replace(/\{ mediaType, fileEncSha256B64, timeoutMs \}/g, '{ mediaType, fileEncSha256B64, timeoutMs, newsletter }');
+        if (!media.includes('const mediaPath = (newsletter && NEWSLETTER_MEDIA_PATH_MAP[mediaType])')) {
+            media = media.replace(
+                /const url = `https:\/\/\$\{hostname\}\$\{MEDIA_PATH_MAP\[mediaType\]\}\/\$\{fileEncSha256B64\}\?auth=\$\{auth\}&token=\$\{fileEncSha256B64\}`;/,
+                "const mediaPath = (newsletter && NEWSLETTER_MEDIA_PATH_MAP[mediaType]) || MEDIA_PATH_MAP[mediaType];\n\t\t\tconst url = `https://${hostname}${mediaPath}/${fileEncSha256B64}?auth=${auth}&token=${fileEncSha256B64}${newsletter ? '&server_thumb_gen=1' : ''}`;"
+            );
+        }
+        messages = messages.replace(
+            /timeoutMs: options\.mediaUploadTimeoutMs\s*\n?\s*}\)/g,
+            'timeoutMs: options.mediaUploadTimeoutMs, newsletter: true\n\t\t})'
+        );
+        fs.writeFileSync(mediaFile, media);
+        fs.writeFileSync(messagesFile, messages);
+    } catch (error) {
+        console.warn('[channelstatus] newsletter upload compatibility skipped:', error?.message || error);
+    }
+}
+ensureNewsletterUploadSupport();
+
+const {
+    downloadMediaMessage,
+    generateMessageIDV2,
+    generateWAMessageContent,
+    normalizeMessageContent,
+    proto,
+} = require('wahab-baileys');
+const { executeWMexQuery } = require('wahab-baileys/lib/Socket/mex.js');
+
+const CHANNEL_JID_RE = /^\d{10,24}@newsletter$/;
+const MAX_MEDIA_BYTES = 50 * 1024 * 1024;
+const CONFIG_PATH = path.join(__dirname, '../data/channelstatus.json');
+const WRAPPER_KEYS = ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension'];
+const COLOR_MAP = {
+    purple: '#9C27B0', violet: '#7B1FA2', pink: '#E91E63', hotpink: '#FF4081', red: '#F44336',
+    orange: '#FF5722', amber: '#FF8F00', yellow: '#FFC107', lime: '#8BC34A', green: '#4CAF50',
+    teal: '#009688', cyan: '#00BCD4', blue: '#2196F3', navy: '#1565C0', indigo: '#3F51B5',
+    black: '#212121', dark: '#263238', grey: '#607D8B', white: '#FAFAFA', brown: '#795548',
+    gold: '#F9A825', maroon: '#880E4F',
+};
+const COLOR_NAMES = Object.keys(COLOR_MAP).join(', ');
+
+function readConfig() {
+    try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) || {}; } catch { return {}; }
+}
+function writeConfig(config) {
+    fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
+}
+function normalizeColor(value) {
+    const name = String(value || '').trim().toLowerCase();
+    if (COLOR_MAP[name]) return COLOR_MAP[name];
+    const hex = name.replace(/^#/, '');
+    return /^[0-9a-f]{6}$/i.test(hex) ? `#${hex}` : null;
+}
+function channelSettings(jid) {
+    const value = readConfig()[jid];
+    return typeof value === 'string' ? { name: jid, color: value } : { name: value?.name || jid, color: value?.color || null };
+}
+function saveChannel(jid) {
+    const config = readConfig();
+    config[jid] = { ...channelSettings(jid), name: channelSettings(jid).name || jid };
+    writeConfig(config);
+}
+function saveColor(jid, color) {
+    const config = readConfig();
+    config[jid] = { ...channelSettings(jid), color };
+    writeConfig(config);
+}
+function savedChannels() {
+    return Object.entries(readConfig()).map(([jid, value], index) => ({
+        index: index + 1,
+        jid,
+        name: typeof value === 'string' ? jid : value?.name || jid,
+        color: typeof value === 'string' ? value : value?.color || null,
+    }));
+}
+function collectAdminChannels(value, output = new Map()) {
+    if (Array.isArray(value)) {
+        for (const item of value) collectAdminChannels(item, output);
+        return output;
+    }
+    if (!value || typeof value !== 'object') return output;
+    const jid = value.jid || value.newsletter_jid || value.newsletter_id || value.id;
+    const role = String(value.role || value.viewer_metadata?.role || '').toUpperCase();
+    if (typeof jid === 'string' && (jid.endsWith('@newsletter') || /^\d{10,24}$/.test(jid)) && ['ADMIN', 'OWNER'].includes(role)) {
+        const normalized = jid.endsWith('@newsletter') ? jid : `${jid}@newsletter`;
+        output.set(normalized, {
+            jid: normalized,
+            name: value.name?.text || value.name || value.thread_metadata?.name?.text || normalized,
+        });
+    }
+    for (const [key, child] of Object.entries(value)) {
+        if (key !== 'viewer_metadata') collectAdminChannels(child, output);
+    }
+    return output;
+}
+async function fetchAdminChannels(sock) {
+    try {
+        const response = await executeWMexQuery(
+            {},
+            '6388546374527196',
+            'xwa2_newsletter_subscribed',
+            sock.query,
+            sock.generateMessageTag,
+        );
+        const live = [...collectAdminChannels(response).values()]
+            .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+        if (live.length) return live.map((channel, index) => ({ ...channelSettings(channel.jid), ...channel, index: index + 1 }));
+    } catch (error) {
+        console.warn('[channelstatus/-list] live channel query failed:', error?.message || error);
+    }
+    return savedChannels();
+}
+function colorFor(jid, inline) {
+    if (inline) return inline === 'random' ? randomColor() : inline;
+    const saved = channelSettings(jid).color;
+    if (saved === 'random' || !saved) return randomColor();
+    return normalizeColor(saved) || COLOR_MAP.purple;
+}
+function randomColor() { return `#${Math.floor(Math.random() * 0xFFFFFF).toString(16).padStart(6, '0')}`; }
+function unwrap(content) {
+    if (!content || typeof content !== 'object') return {};
+    if (typeof normalizeMessageContent === 'function') {
+        try { return normalizeMessageContent(content) || content; } catch (_) {}
+    }
+    let current = content;
+    while (current && typeof current === 'object') {
+        const key = WRAPPER_KEYS.find(candidate => current[candidate]?.message);
+        if (!key) break;
+        current = current[key].message;
+    }
+    return current || {};
+}
+function messageText(message) {
+    const content = unwrap(message?.message);
+    return String(content.conversation || content.extendedTextMessage?.text || content.imageMessage?.caption || content.videoMessage?.caption || '');
+}
+function isPrivate(jid) { return typeof jid === 'string' && (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid')); }
+function findMedia(content) {
+    const normalized = unwrap(content);
+    for (const [kind, key] of [['image', 'imageMessage'], ['video', 'videoMessage'], ['audio', 'audioMessage']]) {
+        if (normalized[key]) return { kind, media: normalized[key] };
+    }
+    return null;
+}
+function quotedContext(content) {
+    const normalized = unwrap(content);
+    return Object.values(normalized).find(value => value?.contextInfo?.quotedMessage)?.contextInfo || null;
+}
+function originalCaption(media, isDirectCommand = false) {
+    const caption = typeof media?.media?.caption === 'string' ? media.media.caption.trim() : '';
+    if (!caption || (isDirectCommand && /^[$!/.]?channelstatus(?:\s|$)/i.test(caption))) return '';
+    return caption;
+}
+function extractFlags(text) {
+    let cleanText = String(text || '').trim();
+    let color = null;
+    const match = cleanText.match(/(?:^|\s)--?color(?:=|\s+)([^\s]+)/i);
+    if (match) {
+        color = match[1].toLowerCase() === 'random' ? 'random' : normalizeColor(match[1]);
+        cleanText = cleanText.replace(match[0], ' ').trim();
+    }
+    return { cleanText, color };
+}
+function targetsAndText(text, channels) {
+    const match = String(text || '').trim().match(/^(\S+)(?:\s+([\s\S]*))?$/);
+    if (!match) return { targets: [], text: '' };
+    const token = match[1];
+    const remainder = (match[2] || '').trim();
+    if (token.toLowerCase() === 'all') return { targets: channels.map(channel => channel.jid), text: remainder };
+    const targets = [];
+    for (const item of token.split(',').map(value => value.trim()).filter(Boolean)) {
+        if (/^\d+$/.test(item) && item.length < 10) {
+            const channel = channels[Number(item) - 1];
+            if (channel) targets.push(channel.jid);
+        } else if (/^\d{10,24}$/.test(item)) targets.push(`${item}@newsletter`);
+        else if (CHANNEL_JID_RE.test(item)) targets.push(item);
+        else return { targets: [], text: String(text || '').trim(), invalid: item };
+    }
+    return { targets: [...new Set(targets)], text: remainder };
+}
+
+function usageText() {
+    return [
+        '📣 *𝐀ꪝ𝛂͜η̽ 𝐌ᴅ — CHANNEL STATUS*',
+        'WhatsApp Channels par temporary status post karein.',
+        '',
+        '*Commands:*',
+        '▸ .channelstatus -list',
+        '▸ .channelstatus <jid|number> <text>',
+        '▸ .channelstatus <jid1>,<jid2> <text>',
+        '▸ .channelstatus all <text>',
+        '▸ .channelstatus --color <name|random> <target> <text>',
+        '▸ .channelstatus -color reset <target>',
+        '',
+        '*Media:*',
+        '▸ Image, video ya audio ke sath `.channelstatus <target>` bhejen ya reply karein.',
+        '',
+        `*Colors:* ${COLOR_NAMES}`,
+        '> *POWERED BY 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐*',
+    ].join('\n');
+}
+
+async function sendChannelStatus(sock, channelJid, content, options = {}) {
+    if (!CHANNEL_JID_RE.test(channelJid)) throw new Error('Target must be a channel JID ending in @newsletter.');
+    if (typeof sock?.sendNode !== 'function' || typeof sock?.waUploadToServer !== 'function') throw new Error('This WhatsApp runtime does not expose the Channel Status sender.');
+    const userJid = sock.user?.id || sock.user?.jid;
+    if (!userJid) throw new Error('The WhatsApp session is not ready.');
+    const message = await generateWAMessageContent(content, { ...options, jid: channelJid, upload: sock.waUploadToServer });
+    const id = generateMessageIDV2(userJid);
+    const plaintext = proto.Message.encode(message).finish();
+    await sock.sendNode({ tag: 'status', attrs: { to: channelJid, id, type: 'text' }, content: [{ tag: 'plaintext', attrs: {}, content: plaintext }] });
+    return { id, channelJid, message };
+}
+
+async function getMediaSource(chatId, message) {
+    const direct = findMedia(message?.message);
+    if (direct) return { sourceMessage: message, ...direct };
+    const context = quotedContext(message?.message);
+    const quoted = findMedia(context?.quotedMessage);
+    if (!quoted) return null;
+    return { sourceMessage: { key: { remoteJid: chatId, id: context.stanzaId, fromMe: false, participant: context.participant }, message: context.quotedMessage }, ...quoted };
+}
+
+async function showList(sock, chatId, message) {
+    const channels = await fetchAdminChannels(sock);
+    const text = channels.length
+        ? ['📋 *CHANNEL STATUS LIST*', `Total: *${channels.length}*`, '', ...channels.map(c => `*${c.index}.* ${c.name}\n   ${c.jid}`), '', 'Target ke liye number use karein, masalan: `.channelstatus 1 Hello`', '> *POWERED BY 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐*'].join('\n')
+        : '📋 *CHANNEL STATUS LIST*\n\nKoi aisa channel nahi mila jahan bot admin ho.\n\n> *POWERED BY 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐*';
+    return sock.sendMessage(chatId, { text }, { quoted: message });
+}
+
+cmd(
+    {
+        pattern: 'channelstatus',
+        alias: ['cstatus', 'chstatus'],
+        desc: 'Post status to WhatsApp channels',
+        category: 'owner',
+        filename: __filename
+    },
+    async (c, mk, m, ctx) => {
+        const chatId = m.chat;
+        if (!isPrivate(chatId)) return ctx.reply('✪ Baraye meherbani yeh command bot ke sath private chat (DM) mein use karein.');
+
+        try {
+            const body = String(ctx.text || messageText(m)).trim();
+            const args = body.replace(/^\S+\s*/, '').trim();
+            if (!args) return ctx.reply(usageText());
+
+            if (/^-list$/i.test(args)) return showList(c, chatId, m);
+
+            const channels = await fetchAdminChannels(c);
+            const colorCommand = args.match(/^--?color\s+(\S+)(?:\s+(\S+))?$/i);
+            if (colorCommand) {
+                const value = colorCommand[1].toLowerCase();
+                const parsed = targetsAndText(colorCommand[2] || '', channels);
+                const jid = parsed.targets[0];
+                if (!jid || (value !== 'random' && value !== 'reset' && !normalizeColor(value))) {
+                    return ctx.reply(`❌ Usage: .channelstatus -color <name|random|reset> <channel number|jid>\n\nAvailable: ${COLOR_NAMES}`);
+                }
+                saveColor(jid, value === 'reset' ? null : value);
+                return ctx.reply(`✅ Channel status color ${value === 'reset' ? 'reset ho gaya hai' : `${value} set ho gaya hai`} (${jid}).`);
+            }
+
+            const { cleanText, color: inlineColor } = extractFlags(args);
+            const parsed = targetsAndText(cleanText, channels);
+            if (parsed.invalid || !parsed.targets.length || (!parsed.text && !findMedia(m?.message) && !quotedContext(m?.message))) {
+                return ctx.reply(usageText());
+            }
+
+            const media = await getMediaSource(chatId, m);
+            let content;
+            let sendOptions = {};
+
+            if (media) {
+                const buffer = await downloadMediaMessage(media.sourceMessage, 'buffer', {}, { reuploadRequest: c.updateMediaMessage });
+                if (!Buffer.isBuffer(buffer) || !buffer.length) throw new Error('Media download nahi ho saka.');
+                if (buffer.length > MAX_MEDIA_BYTES) throw new Error('Media ka size bohot bara hai (max 50 MB).');
+                const mimetype = media.media.mimetype || (media.kind === 'image' ? 'image/jpeg' : media.kind === 'video' ? 'video/mp4' : 'audio/ogg; codecs=opus');
+                const caption = parsed.text || originalCaption(media, media.sourceMessage === m);
+                if (media.kind === 'image') content = { image: buffer, mimetype, ...(caption ? { caption } : {}) };
+                else if (media.kind === 'video') content = { video: buffer, mimetype, ...(caption ? { caption } : {}) };
+                else content = { audio: buffer, mimetype, ptt: Boolean(media.media.ptt) };
+            } else {
+                content = { text: parsed.text };
+            }
+
+            const results = [];
+            for (const jid of parsed.targets) {
+                try {
+                    saveChannel(jid);
+                    sendOptions = media ? {} : { backgroundColor: colorFor(jid, inlineColor) };
+                    await sendChannelStatus(c, jid, content, sendOptions);
+                    results.push(`✅ ${jid} — Posted`);
+                } catch (error) {
+                    results.push(`❌ ${jid} — ${String(error.message || error).slice(0, 180)}`);
+                }
+            }
+
+            const success = results.filter(line => line.startsWith('✅')).length;
+            return ctx.reply([
+                `📣 *CHANNEL STATUS RESULTS*`,
+                `Sent to *${success}/${parsed.targets.length}* channels:`,
+                '',
+                ...results,
+                '',
+                '> *POWERED BY 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐*'
+            ].join('\n'));
+
+        } catch (error) {
+            console.error('[channelstatus] send failed:', error?.message || error);
+            return ctx.reply(`❌ Channel Status fail ho gaya.\n\n_${String(error?.message || 'Unknown error').slice(0, 400)}_`);
+        }
+    }
+);
