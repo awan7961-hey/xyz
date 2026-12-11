@@ -7,7 +7,7 @@ const { PassThrough } = require('stream');
 const { downloadContentFromMessage, generateMessageIDV2 } = require('wahab-baileys');
 
 let isOwnerOrSudo = null;
-try { isOwnerOrSudo = require('../lib/isOwner'); } catch { }
+// (purana lib/isOwner tha hi nahi — dead path hataya; owner check ctx.isOwner se hota hai)
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const CONFIG_PATH = path.join(__dirname, '../data/gcstatus.json');
@@ -245,7 +245,7 @@ async function resolveTargetJids(sock, senderId, targetSpecs) {
 
 // ── Group name ────────────────────────────────────────────────────────────────
 let getGroupMetadataCached = null;
-try { ({ getGroupMetadataCached } = require('../lib/isAdmin')); } catch { }
+// (purana lib/isAdmin tha hi nahi — dead path hataya; groupMetadata seedha sock se aata hai)
 
 async function getGroupName(sock, jid) {
     if (!jid || !jid.endsWith('@g.us')) return jid || 'Unknown Group';
