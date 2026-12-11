@@ -1,4 +1,4 @@
-const { cmd } = require('../cmd');
+const { cmd, autoDeleteCard } = require('../cmd');
 const { randomBytes } = require('crypto');
 
 cmd({
@@ -91,6 +91,7 @@ cmd({
                 }
             }
         }, { messageId: editId });
+        autoDeleteCard(conn, from, msgId);   // 25 minute baad card khud delete
 
         // React to show success
         await conn.sendMessage(from, { react: { text: '✅', key: mek.key } });
