@@ -3,7 +3,7 @@
 
 const { cmd } = require('../cmd');
 const dl = require('../lib/downloader');
-const { sniff } = require('../lib/media');
+const { sniff } = require('../lib/downloader').media;
 
 // ─── Is plugin ki APIs (nayi API ek line me add karo) ───
 const { T, ruhend } = dl;
