@@ -3,7 +3,7 @@
 'use strict';
 
 const { downloadMediaMessage } = require('wahab-baileys');
-const { noPrefix } = require('../lib/noprefix');
+const { noPrefix } = require('../cmd');
 const { digits } = require('../lib/functions');
 
 // Text triggers keep their existing behavior: send the status to its poster.
