@@ -3,7 +3,7 @@
 const axios = require('axios');
 const { cmd } = require('../cmd');
 const { sendCarousel } = require('../lib/ui');
-const { onReply, register } = require('../lib/replySession');
+const { onReply, register } = require('../cmd');
 
 const SEARCH_URL = 'https://www.tikwm.com/api/feed/search/';
 const MAX_RESULTS = 5;
