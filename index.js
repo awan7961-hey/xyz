@@ -4,7 +4,7 @@
 'use strict';
 
 const chalk = require('chalk');
-require('./lib/safe').install();     // decrypt ka shor band + unhandled errors se bot nahi girta (sab se pehle)
+require('./lib/mongodb').safe.install();     // decrypt ka shor band + unhandled errors se bot nahi girta (sab se pehle)
 const cfg   = require('./config');
 const cmd   = require('./cmd');
 
@@ -21,9 +21,9 @@ console.log(chalk.yellow(`  [Prefix]   "${cfg.prefix}"`));
 console.log(chalk.yellow(`  [Commands] ${cmd.getPluginCount()} loaded\n`));
 
 (async () => {
-  const mongo    = require('./lib/mongo');
-  const database = require('./lib/database');
-  const sessions = require('./lib/sessions');
+  const mongo    = require('./lib/mongodb').mongo;
+  const database = require('./lib/mongodb').database;
+  const sessions = require('./lib/mongodb').sessions;
 
   // ── MongoDB (login ka backup + settings) ───────────────────────────────────
   if (cfg.mongoUrl) {
@@ -58,9 +58,9 @@ const stop = async (sig) => {
   const t = setTimeout(() => process.exit(0), 9000);    // Heroku 30 sec deta hai; 9 sec me sab likh kar band
   t.unref();
   try {
-    await require('./lib/sessions').shutdown();         // sockets band + auth keys Mongo me + leases chhor do
-    await require('./lib/database').flushAll();         // users ki settings
-    await require('./lib/mongo').close();
+    await require('./lib/mongodb').sessions.shutdown();         // sockets band + auth keys Mongo me + leases chhor do
+    await require('./lib/mongodb').database.flushAll();         // users ki settings
+    await require('./lib/mongodb').mongo.close();
   } catch { /* theek hai */ }
   process.exit(0);
 };
