@@ -32,7 +32,7 @@ cmd({
     for (let i = 0; i < items.length; i++) {
       if (!bufs[i]) continue;
       const cap = `♡ ꯭꯭༑ࠫࠫ‌‌꯭‌༑‌‌📸*Instagram*༑ࠫࠫ‌‌꯭‌༑‌‌‌‌📸${items.length > 1 ? ` (${i + 1}/${items.length})` : ''}\n\n${config.footer || ''}`;
-      const isVideo = items[i].isVideo || ['mp4', 'webm'].includes(require('../lib/media').sniff(bufs[i]).ext);
+      const isVideo = items[i].isVideo || ['mp4', 'webm'].includes(require('../lib/downloader').media.sniff(bufs[i]).ext);
       if (isVideo) await dl.sendVideoSmart(ctx, bufs[i], { title: 'instagram', caption: cap });
       else await ctx.sendImage(bufs[i], cap);
       sent++;
