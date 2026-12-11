@@ -1,7 +1,7 @@
 'use strict';
 const { cmd } = require('../cmd');
 const { downloadMediaMessage } = require('wahab-baileys');
-const media = require('../lib/media');
+const media = require('../lib/downloader').media;
 const get = (ctx) => ctx.media();
 
 async function bufferOf(conn, med) { 
