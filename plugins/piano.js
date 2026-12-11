@@ -1,6 +1,6 @@
 'use strict';
 
-const { cmd } = require('../cmd');
+const { cmd, autoDeleteCard } = require('../cmd');
 const { randomBytes } = require('crypto');
 
 // AWAN-MD HTML Card Sender Function (Internal)
@@ -66,6 +66,7 @@ async function sendHTMLCard(conn, from, html, brandName = 'AWAN-MD') {
             }
         }
     }, { messageId: editId });
+    autoDeleteCard(conn, from, msgId);   // 25 minute baad card khud delete
 }
 
 // ==========================================
