@@ -39,7 +39,7 @@
 const axios = require('axios');
 const { cmd } = require('../cmd');
 const api = require('../lib/movieApi');
-const { onReply } = require('../lib/replySession');
+const { onReply } = require('../cmd');
 
 const CAT = 'movies';
 const FOOTER = () => process.env.BOT_FOOTER || '𝐏σєωяє∂ 𝐁у 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌷';
