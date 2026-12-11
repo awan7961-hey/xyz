@@ -14,7 +14,7 @@ const path = require('path');
 const axios = require('axios');
 const { pipeline } = require('stream/promises');
 const { cmd } = require('../cmd');
-const { onReply } = require('../lib/replySession');
+const { onReply } = require('../cmd');
 
 const CAT = 'movies';
 const CINESUBZ_API = 'https://api.omegatech.app/api/movie/CineSubz';
