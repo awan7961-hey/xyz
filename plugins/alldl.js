@@ -2,7 +2,7 @@
 
 const { cmd } = require('../cmd');
 const dl = require('../lib/downloader');
-const media = require('../lib/media');
+const media = require('../lib/downloader').media;
 
 const { T, ruhend } = dl;
 const URL_RE = /https?:\/\/[^\s<>"']+/i;
