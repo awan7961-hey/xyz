@@ -164,10 +164,11 @@ web('country', 'Mulk ki maloomat', 'Pakistan', async ({ text }) => {
 // ═══════════════════════════════════════════════════════════════════════════
 // 📖 QURAN
 // ═══════════════════════════════════════════════════════════════════════════
-web('quran', 'Quran ayah', '2:255', async ({ text }) => {
+web('quranayah', 'Quran ayah', '2:255',   // pehle 'quran' tha jo islamic.js wale .quran se takra kar ignore ho raha tha
+  async ({ text }) => {
   const ref = (text || '').trim();
   const mm = ref.match(/^(\d+)\s*[:\/]\s*(\d+)$/);
-  if (!mm) return '❌ Usage: `.quran 2:255`';
+  if (!mm) return '❌ Usage: `.quranayah 2:255`';
   const [, s, a] = mm;
   const d = await J(`https://api.alquran.cloud/v1/ayah/${s}:${a}/editions/quran-uthmani,en.sahih`);
   const ar = d?.data?.[0];
