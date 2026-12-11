@@ -1,0 +1,635 @@
+/* ─────────────────────────────────────────────────────────────────────────────
+ * plugins/movie.js — Movies, Series & Anime (search → details → download as DOCUMENT)
+ * API: MovieBox (lib/movieApi.js) — movieboxapi.vercel.app + OmegaTech fallback,
+ *      media through direct CDN (Referer) → proxy.cinemind.name.ng proxy-download → proxy stream.
+ * Reply menus: global reply system (lib/replySession.js) — reply to any menu with a number.
+ *
+ *   .movie  <name>   (.mv .film)                 movies only
+ *   .series <name>   (.tv .tvshow .webseries)    series only
+ *   .anime  <name>                               anime (series + films)
+ *   .trending [movies|series]  (.popular)        what is hot right now
+ *   .mvinfo <subjectId>                          open a title by its id
+ *   .movieapi                                    (owner) API / proxy / disk health check
+ *
+ *   Flow (all by REPLYING to the bot's message):
+ *     results list → number → details card (poster + info)
+ *       Movie : 1 Download · 2 Stream links · 3 Trailer · 4 Poster · 5 Cast
+ *       Series: 1 Episodes · 2 Trailer · 3 Poster · 4 Cast
+ *     Episodes: season → episode → quality → file is sent as a DOCUMENT
+ *     After an episode: reply 1 for the next episode (same quality)
+ *
+ *   Download: the bot downloads the file to a temp file on DISK with several parallel Range
+ *   connections (fast, ~100 MB RAM even for 2 GB files), uploads it to WhatsApp as a document
+ *   from that file, then deletes it. Files above MOVIE_MAX_DOC_MB are sent as links.
+ *
+ * Env (optional):
+ *   MOVIE_MAX_DOC_MB       largest file sent as a document (default 2048 MB = WhatsApp's 2 GB limit; bigger → link)
+ *   MOVIE_MAX_PARALLEL     simultaneous movie downloads per process (default 2)
+ *   MOVIE_DL_CONNECTIONS   parallel connections per download (default 6)
+ *   MOVIE_SEND_SUBS        send English subtitle (.srt) with the movie (default on, "false" = off)
+ *   MOVIE_TMP_DIR          temp folder for downloads (default OS temp /awan-movie)
+ *   MEDIA_PROXY_BASE_URL / PUBLIC_BASE_URL   media proxy (default https://proxy.cinemind.name.ng)
+ *   MOVIE_URL_ORDER        e.g. "download,stream,direct" to prefer the proxy over the CDN
+ *
+ * Branding : 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌹 | Zahid Tech
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+'use strict';
+
+const axios = require('axios');
+const { cmd } = require('../cmd');
+const api = require('../lib/movieApi');
+const { onReply } = require('../lib/replySession');
+
+const CAT = 'movies';
+const FOOTER = () => process.env.BOT_FOOTER || '𝐏σєωяє∂ 𝐁у 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌷';
+const fs = require('fs');
+const MAX_DOC_BYTES = (Number(process.env.MOVIE_MAX_DOC_MB) || 2048) * 1024 * 1024;
+const SEND_SUBS = !/^(0|false|off|no)$/i.test(String(process.env.MOVIE_SEND_SUBS || 'true'));
+const MAX_PARALLEL = Math.max(1, Number(process.env.MOVIE_MAX_PARALLEL) || 2);
+const MAX_TRAILER_BYTES = 60 * 1024 * 1024;
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Helpers
+// ═══════════════════════════════════════════════════════════════════════════
+const foot = () => `\n\n> *${FOOTER()}*`;
+
+function fmtBytes(b) {
+  if (!b) return '';
+  if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(2)} GB`;
+  return `${(b / 1024 ** 2).toFixed(0)} MB`;
+}
+function fmtDuration(sec) {
+  if (!sec) return '';
+  if (sec < 60) return `${Math.max(1, Math.round(sec))}s`;
+  const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+  return h ? `${h}h ${m}m` : `${m}m`;
+}
+const LANG_FIX = { esla: 'Spanish (Latin America)', ptbr: 'Portuguese (Brazil)', es: 'Spanish', pt: 'Portuguese', zh: 'Chinese', ur: 'Urdu' };
+/** "esla dub" → "Spanish (Latin America) dub" */
+function langName(l) {
+  const raw = String(l.name || '').trim();
+  const head = raw.replace(/\s+(dub|sub)$/i, '');
+  const fixed = LANG_FIX[head.toLowerCase()];
+  return fixed ? `${fixed}${/sub$/i.test(raw) ? ' sub' : / dub$/i.test(raw) ? ' dub' : ''}` : raw;
+}
+const pad2 = (n) => String(n).padStart(2, '0');
+const epTag = (s, e) => (s || e ? `S${pad2(s)}E${pad2(e)}` : '');
+const isAnime = (it) => it.genres.some((g) => /anime/i.test(g));
+const kindLabel = (it) => (it.type === api.TYPE.SERIES ? (isAnime(it) ? 'Anime Series' : 'Series') : (isAnime(it) ? 'Anime Movie' : 'Movie'));
+const kindEmoji = (it) => (it.type === api.TYPE.SERIES ? '📺' : '🎬');
+
+/** Comparable form: lower-case, no accents/punctuation, repeated letters collapsed ("Pathaan" → "pathan") */
+function norm(s) {
+  return String(s || '')
+    .normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+    .replace(/\bs\d+(\s*-\s*s?\d+)?\b/g, ' ')         // "S1-S5", "S2"
+    .replace(/[^a-z0-9\u0600-\u06ff\u0900-\u097f]+/g, ' ')
+    .replace(/(.)\1+/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+/** "Breaking Bad S5" / "Naruto: Shippuden [English] S1-S4" → display title without season suffix */
+function cleanTitle(t) {
+  return String(t || '').replace(/\s+S\d+(\s*-\s*S?\d+)?\s*$/i, '').trim();
+}
+function lev(a, b) {
+  if (a === b) return 0;
+  const dp = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0]; dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = dp[j];
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = tmp;
+    }
+  }
+  return dp[b.length];
+}
+/** 0..100 — how well a title matches the user's query */
+function relevance(title, query) {
+  const t = norm(title), q = norm(query);
+  if (!t || !q) return 0;
+  if (t === q) return 100;
+  if (t.startsWith(q + ' ')) return 90 - Math.min(10, t.length - q.length);
+  if (t.startsWith(q)) return 80;
+  if (` ${t} `.includes(` ${q} `)) return 75;
+  if (t.includes(q)) return 65;
+  const tt = t.split(' '), qt = q.split(' ');
+  const hit = qt.filter((w) => tt.some((x) => x === w || (w.length >= 4 && x.length >= 4 && lev(w, x) <= 1) || (w.length >= 3 && x.startsWith(w)))).length;
+  return Math.round((hit / qt.length) * 60);
+}
+
+/** Remove adult/music/no-resource, keep wanted types, merge duplicate series seasons, rank by match */
+function refine(items, query, { types } = {}) {
+  const seen = new Map();
+  for (const it of items) {
+    if (!it.id || it.isAdult || !it.hasResource) continue;
+    if (it.type !== api.TYPE.MOVIE && it.type !== api.TYPE.SERIES) continue;   // music videos, shorts, etc.
+    if (types && !types.includes(it.type)) continue;
+    const prev = seen.get(it.id);
+    if (prev) {
+      if (it.season) prev._seasons.add(it.season);
+      if (it.year && (!prev.year || it.year < prev.year)) prev.year = it.year;   // merged series → first-season year
+      continue;
+    }
+    const lean = {
+      id: it.id, detailPath: it.detailPath, dubs: it.dubs, type: it.type, title: cleanTitle(it.title), year: it.year, rating: it.rating,
+      ratingCount: it.ratingCount, genres: it.genres, country: it.country,
+      _seasons: new Set(it.season ? [it.season] : []),
+    };
+    lean.score = query ? relevance(it.title, query) : 50;
+    seen.set(it.id, lean);
+  }
+  const list = [...seen.values()].map((x) => ({ ...x, seasons: [...x._seasons].sort((a, b) => a - b), _seasons: undefined }));
+  return list.sort((a, b) => b.score - a.score || b.ratingCount - a.ratingCount);
+}
+
+const react = (conn, m, e) => conn.sendMessage(m.chat || m.key.remoteJid, { react: { text: e, key: m.key } }).catch(() => {});
+
+async function thumbFrom(url) {
+  if (!url) return null;
+  try {
+    const { data } = await axios.get(url, { responseType: 'arraybuffer', timeout: 15_000 });
+    try {
+      const sharp = require('sharp');
+      return await sharp(Buffer.from(data)).resize(320, 320, { fit: 'inside' }).jpeg({ quality: 70 }).toBuffer();
+    } catch { return Buffer.from(data).length < 200 * 1024 ? Buffer.from(data) : null; }
+  } catch { return null; }
+}
+
+function safeName(s) {
+  return String(s || '').replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Upload queue (big files: keep memory/disk sane on small servers)
+// ═══════════════════════════════════════════════════════════════════════════
+let running = 0;
+const waiting = [];
+function slot() {
+  if (running < MAX_PARALLEL) { running++; return Promise.resolve(0); }
+  return new Promise((resolve) => waiting.push(resolve)).then(() => waiting.length + 1);
+}
+function release() {
+  const next = waiting.shift();
+  if (next) next(); else running = Math.max(0, running - 1);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Screens
+// ═══════════════════════════════════════════════════════════════════════════
+const MODES = {
+  movie:  { label: 'Movies', emoji: '🎬', types: [api.TYPE.MOVIE], other: api.TYPE.SERIES, otherCmd: 'series' },
+  series: { label: 'Series', emoji: '📺', types: [api.TYPE.SERIES], other: api.TYPE.MOVIE, otherCmd: 'movie' },
+  anime:  { label: 'Anime', emoji: '🎌', types: null },
+  all:    { label: 'Titles', emoji: '🔎', types: null },
+};
+
+/** Fetch a page, refine and send the numbered results menu */
+async function showResults(conn, m, ctx, { mode, query, page = 1, trendingType }) {
+  const M = MODES[mode] || MODES.all;
+  await react(conn, m, '🔎');
+
+  let res;
+  if (trendingType !== undefined) res = await api.trending(page, 20);
+  else res = await api.search(query, page, 20, 'ALL');
+
+  let all = refine(res.items, trendingType !== undefined ? '' : query);
+  if (trendingType) all = all.filter((x) => x.type === trendingType);
+  if (mode === 'anime') {
+    const anime = all.filter((x) => x.genres.some((g) => /anim/i.test(g)));
+    if (anime.length) all = anime;
+  }
+  let items = M.types ? all.filter((x) => M.types.includes(x.type)) : all;
+  const others = M.other ? all.filter((x) => x.type === M.other && x.score >= 40) : [];
+
+  // Relevance: keep only real matches; if nothing matches, show the closest ones
+  let closest = false;
+  if (query && trendingType === undefined) {
+    const good = items.filter((x) => x.score >= 40);
+    if (good.length) items = good; else closest = items.length > 0;
+  }
+
+  const prefix = ctx.prefix || '.';
+  if (!items.length) {
+    const lines = [`❌ No ${M.label.toLowerCase()} found for *"${query}"*${page > 1 ? ` on page ${page}` : ''}.`];
+    if (others.length) lines.push(`\n${M.other === api.TYPE.SERIES ? '📺' : '🎬'} But I found ${others.length} matching ${M.other === api.TYPE.SERIES ? 'series' : 'movie(s)'}: *${prefix}${M.otherCmd} ${query}*`);
+    if (res.pager.hasMore) {
+      lines.push(`\n➡️ Reply *next* to check page ${page + 1}.`);
+      await ctx.sendMenu({ text: lines.join('\n') + foot() }, 'movie:list', { mode, query, page, trendingType, items: [], hasMore: true });
+    } else await ctx.reply(lines.join('\n'));
+    return;
+  }
+
+  const title = trendingType !== undefined
+    ? `🔥 *Trending ${trendingType === 1 ? 'Movies' : trendingType === 2 ? 'Series' : 'Now'}*`
+    : `${M.emoji} *${M.label} — "${query}"*`;
+  const rows = items.map((it, i) => {
+    const meta = [it.year, it.rating ? `⭐ ${it.rating}` : '', it.country].filter(Boolean).join(' · ');
+    const seasons = it.type === api.TYPE.SERIES && it.seasons.length > 1 ? ` (S${it.seasons[0]}–S${it.seasons[it.seasons.length - 1]})` : '';
+    return `*${i + 1}.* ${kindEmoji(it)} ${it.title}${seasons}\n     ${meta}${it.genres.length ? `\n     🏷 ${it.genres.slice(0, 3).join(', ')}` : ''}`;
+  });
+
+  let text = `${title}\n📄 Page ${res.pager.page}${res.pager.total ? ` · ${res.pager.total} raw results` : ''}\n`;
+  if (closest) text += `_No exact match — closest results:_\n`;
+  text += `\n${rows.join('\n\n')}\n\n💬 *Reply with a number* to open it.`;
+  if (res.pager.hasMore) text += `\n➡️ Reply *next* for more results.`;
+  if (page > 1) text += `\n⬅️ Reply *prev* for the previous page.`;
+  if (others.length) text += `\n${M.other === api.TYPE.SERIES ? '📺' : '🎬'} Also ${others.length} matching ${M.other === api.TYPE.SERIES ? 'series' : 'movie(s)'}: *${prefix}${M.otherCmd} ${query}*`;
+  text += foot();
+
+  await ctx.sendMenu({ text }, 'movie:list', { mode, query, page, trendingType, items, hasMore: res.pager.hasMore });
+  await react(conn, m, '✅');
+}
+
+/** Details card with poster + action menu */
+async function showDetails(conn, m, ctx, id, listItem) {
+  await react(conn, m, '📄');
+  const d = await api.info(id);
+  if (!d.id) throw new Error('Title not found.');
+  if (!d.dubs.length && listItem?.dubs?.length) d.dubs = listItem.dubs;
+  if (!d.detailPath && listItem?.detailPath) d.detailPath = listItem.detailPath;
+  d.title = cleanTitle(d.title) || d.title;
+  d.dubs = d.dubs.map((x) => ({ ...x, name: langName(x) }));
+  if (d.isAdult) return ctx.reply('🔞 This title is restricted and cannot be shown.');
+
+  const isSeries = d.type === api.TYPE.SERIES;
+  const audio = d.dubs.filter((x) => x.kind === 'audio').map((x) => x.name.replace(/ dub$/i, '') + (x.original ? ` (${x.code || 'original'})` : ''));
+  const subbed = d.dubs.filter((x) => x.kind === 'sub').map((x) => x.name.replace(/ sub$/i, ''));
+  const seasonsLine = isSeries && d.seasons.length
+    ? d.seasons.map((s) => `S${s.season} (${s.episodes} ep)`).join(', ')
+    : '';
+  const quals = d.qualities.map((q) => `${q}p`).join(', ');
+
+  const L = [`${kindEmoji(d)} *${d.title}*${d.year ? ` (${d.year})` : ''}`, ''];
+  L.push(`🎭 *Type:* ${kindLabel(d)}`);
+  if (d.genres.length) L.push(`🏷 *Genre:* ${d.genres.join(', ')}`);
+  if (d.rating) L.push(`⭐ *IMDb:* ${d.rating}/10${d.ratingCount ? ` (${d.ratingCount.toLocaleString('en-US')} votes)` : ''}`);
+  if (d.releaseDate) L.push(`📅 *Released:* ${d.releaseDate}`);
+  if (!isSeries && d.duration) L.push(`⏱ *Duration:* ${fmtDuration(d.duration)}`);
+  if (d.country) L.push(`🌍 *Country:* ${d.country}`);
+  if (seasonsLine) L.push(`📺 *Seasons:* ${seasonsLine}`);
+  if (quals) L.push(`🎞 *Qualities:* ${quals}`);
+  if (audio.length) L.push(`🔊 *Audio:* ${audio.join(', ')}`);
+  if (subbed.length) L.push(`💬 *Hard-subbed versions:* ${subbed.join(', ')}`);
+  if (d.subtitles.length) L.push(`📝 *Subtitles:* ${d.subtitles.slice(0, 12).join(', ')}${d.subtitles.length > 12 ? ` +${d.subtitles.length - 12}` : ''}`);
+  if (d.description) L.push('', `📖 ${d.description.length > 450 ? d.description.slice(0, 450) + '…' : d.description}`);
+
+  const options = isSeries
+    ? [['episodes', '📺 Seasons & episodes (download)'], ['trailer', '🎞 Trailer'], ['poster', '🖼 Poster'], ['cast', '👥 Cast & crew']]
+    : [['download', '📥 Download (choose quality) — sent as document'], ['stream', '▶️ Stream links'], ['trailer', '🎞 Trailer'], ['poster', '🖼 Poster'], ['cast', '👥 Cast & crew']];
+  if (!d.trailer) options.splice(options.findIndex((o) => o[0] === 'trailer'), 1);
+  L.push('', '*Reply with a number:*', ...options.map(([, label], i) => `*${i + 1}.* ${label}`));
+  L.push(`\n🆔 ${d.id}`);
+  const caption = L.join('\n') + foot();
+
+  const data = { id: d.id, options: options.map((o) => o[0]), detail: d };
+  try {
+    if (!d.cover) throw new Error('no cover');
+    await ctx.sendMenu({ image: { url: d.cover }, caption }, 'movie:detail', data);
+  } catch {
+    await ctx.sendMenu({ text: caption }, 'movie:detail', data);
+  }
+  await react(conn, m, '✅');
+}
+
+/** Languages menu (or skip straight to qualities when there is only one) */
+async function chooseLanguage(conn, m, ctx, job) {
+  const orig = { id: job.detail.id, detailPath: job.detail.detailPath, name: 'Original Audio', kind: 'audio', original: true, code: '' };
+  const langs = job.detail.dubs.length ? job.detail.dubs.map((l) => ({ ...l, detailPath: l.detailPath || (l.id === job.detail.id ? job.detail.detailPath : '') })) : [orig];
+  if (job.detail.dubs.length && !langs.some((l) => l.id === job.detail.id)) langs.unshift(orig);
+  const ordered = [...langs].sort((a, b) => (b.original - a.original) || (a.kind === b.kind ? 0 : a.kind === 'audio' ? -1 : 1));
+  if (ordered.length === 1) return chooseQuality(conn, m, ctx, { ...job, lang: ordered[0] });
+
+  const rows = ordered.map((l, i) => `*${i + 1}.* ${l.kind === 'audio' ? '🔊' : '💬'} ${l.name}${l.original ? ' ⭐' : ''}${l.kind === 'sub' ? ' _(subtitled video)_' : ''}`);
+  const what = job.season ? `${job.detail.title} — ${epTag(job.season, job.episode)}` : job.detail.title;
+  const text = `🌐 *Choose language*\n🎬 ${what}\n\n${rows.join('\n')}\n\n💬 Reply with a number.${foot()}`;
+  await ctx.sendMenu({ text }, 'movie:lang', { ...job, langs: ordered });
+}
+
+/** Qualities menu for one language (and one episode for series) */
+async function chooseQuality(conn, m, ctx, job) {
+  await react(conn, m, '⏳');
+  const src = await api.sources(job.lang.id, job.lang.detailPath || job.detail.detailPath, job.season || 0, job.episode || 0);
+  if (!src.files.length) {
+    const alt = job.lang.id !== job.detail.id ? ' Try another language.' : '';
+    return ctx.reply(`📭 No files available for *${job.detail.title}*${job.season ? ` ${epTag(job.season, job.episode)}` : ''} in *${job.lang.name}*.${alt}`);
+  }
+  const what = `${job.detail.title}${job.season ? ` — ${epTag(job.season, job.episode)}` : ''}`;
+
+  if (job.action === 'stream') {
+    const rows = src.mp4.map((f) => `🎞 *${f.quality}*${f.size ? ` · ${fmtBytes(f.size)}` : ''}${f.codec ? ` · ${f.codec}` : ''}\n▶️ ${f.streamUrl}\n📥 ${f.downloadUrl}`);
+    if (!rows.length) return ctx.reply(`📭 No stream links available for *${what}*.`);
+    await ctx.reply(`▶️ *Stream / download links*\n🎬 ${what}\n\n${rows.join('\n\n')}\n\n_▶️ = play in browser / VLC / MX Player · 📥 = direct download. Links expire in a few hours._${foot()}`);
+    await react(conn, m, '✅');
+    return;
+  }
+
+  const files = src.mp4.map((f) => ({ ...f, subtitles: undefined }));
+  const subtitle = pickSubtitle(src.subtitles);
+  if (!files.length) {
+    return ctx.reply(`📭 No downloadable file for *${what}* (only VIP-locked qualities). Try another title.`);
+  }
+  // Remembered quality (next-episode flow): skip the menu
+  if (job.preferHeight) {
+    const pick = files.find((f) => f.height === job.preferHeight) || files.find((f) => f.height < job.preferHeight) || files[files.length - 1];
+    return deliver(conn, m, ctx, { ...job, file: pick, subtitle });
+  }
+  if (files.length === 1) return deliver(conn, m, ctx, { ...job, file: files[0], subtitle });
+
+  const rows = files.map((f, i) => `*${i + 1}.* 🎞 *${f.quality}*${f.size ? ` · ${fmtBytes(f.size)}` : ''}${f.codec === 'hevc' ? ' · HEVC' : ''}${f.size > MAX_DOC_BYTES ? ' _(link only — too large)_' : ''}`);
+  const text = `📥 *Choose quality*\n🎬 ${what}\n🔊 ${job.lang.name}\n\n${rows.join('\n')}\n\n💬 Reply with a number. The file is sent as a document.${foot()}`;
+  await ctx.sendMenu({ text }, 'movie:quality', { ...job, files, subtitle });
+  await react(conn, m, '✅');
+}
+
+/** English subtitle first, then Urdu/Hindi, else none */
+function pickSubtitle(subs = []) {
+  const by = (re) => subs.find((s) => re.test(s.lang) || re.test(s.name));
+  return by(/^en$|english/i) || null;
+}
+
+/** Progress line for the status message */
+function progressText(head, p) {
+  const pct = p.total ? Math.min(100, Math.floor((p.done / p.total) * 100)) : 0;
+  const bar = '█'.repeat(Math.round(pct / 10)) + '░'.repeat(10 - Math.round(pct / 10));
+  const eta = p.speed > 0 && p.total ? fmtDuration(Math.round((p.total - p.done) / p.speed)) : '';
+  return `📥 *Downloading…*\n${head}\n\n${bar} ${pct}%\n${fmtBytes(p.done) || '0 MB'} / ${fmtBytes(p.total) || '?'} · ⚡ ${(p.speed / 1048576).toFixed(1)} MB/s${eta ? ` · ⏳ ${eta}` : ''}`;
+}
+
+/** Download to disk → upload as a WhatsApp document → delete (or send links if too big / failed) */
+async function deliver(conn, m, ctx, job) {
+  const { file, detail, lang } = job;
+  const tag = epTag(job.season, job.episode);
+  const langTag = lang && !lang.original ? ` [${lang.name}]` : '';
+  const fileName = `${safeName(`${detail.title}${detail.year && !tag ? ` (${detail.year})` : ''}${tag ? ` ${tag}` : ''}${langTag} ${file.quality}`)}.mp4`;
+  const head = `🎬 *${detail.title}*${detail.year && !tag ? ` (${detail.year})` : ''}${tag ? ` — ${tag}` : ''}\n🎞 ${file.quality}${file.size ? ` · 📦 ${fmtBytes(file.size)}` : ''}${langTag ? ` · 🔊 ${lang.name}` : ''}`;
+  const linkMsg = (why) => `${head}\n\n${why}\n\n📥 *Download:* ${file.downloadUrl || file.directUrl}\n▶️ *Stream:* ${file.streamUrl}\n_Links expire in a few hours._${foot()}`;
+
+  if (file.size && file.size > MAX_DOC_BYTES) {
+    await ctx.reply(linkMsg(`⚠️ This file is ${fmtBytes(file.size)} — larger than the WhatsApp limit (${fmtBytes(MAX_DOC_BYTES)}). Pick a lower quality or use the link:`));
+    return afterEpisode(conn, m, ctx, job);
+  }
+
+  const queued = running >= MAX_PARALLEL;
+  const status = await conn.sendMessage(ctx.from, { text: `📥 *Downloading…*\n${head}\n\n⏳ ${queued ? 'Queued — another download is running, yours starts next.' : 'Starting fast download…'}` }, { quoted: m }).catch(() => null);
+  const edit = (text) => (status?.key ? conn.sendMessage(ctx.from, { text, edit: status.key }).catch(() => {}) : Promise.resolve());
+  await react(conn, m, '⬇️');
+  await slot();
+
+  let dl = null;
+  try {
+    let lastEdit = 0;
+    dl = await api.downloadToFile(file, {
+      onProgress: (p) => {
+        if (Date.now() - lastEdit < 9_000) return;
+        lastEdit = Date.now();
+        edit(progressText(head, p));
+      },
+      // signed links expire → fetch fresh ones once if every url failed
+      refresh: async () => {
+        const src = await api.sources(lang?.id || detail.id, lang?.detailPath || detail.detailPath, job.season || 0, job.episode || 0, { fresh: true });
+        return src.mp4.find((f) => f.height === file.height) || null;
+      },
+    });
+    if (dl.size > MAX_DOC_BYTES) {
+      await edit(linkMsg(`⚠️ This file is ${fmtBytes(dl.size)} — too large for WhatsApp. Use the link:`));
+      return afterEpisode(conn, m, ctx, job);
+    }
+    await edit(`📤 *Uploading to WhatsApp…*\n${head}\n\n✅ Downloaded ${fmtBytes(dl.size)} in ${fmtDuration(Math.max(1, Math.round(dl.ms / 1000)))} (⚡ ${(dl.speed / 1048576).toFixed(1)} MB/s)\n⏳ Uploading the document, please wait…`);
+    await react(conn, m, '📤');
+
+    const jpegThumbnail = await thumbFrom(detail.cover);
+    await conn.sendMessage(ctx.from, {
+      document: { url: dl.path },               // Baileys streams it from disk (no RAM buffer)
+      mimetype: 'video/mp4',
+      fileName,
+      caption: `✅ ${head}${detail.genres?.length ? `\n🏷 ${detail.genres.slice(0, 3).join(', ')}` : ''}${detail.rating ? ` · ⭐ ${detail.rating}` : ''}${foot()}`,
+      ...(jpegThumbnail ? { jpegThumbnail } : {}),
+    }, { quoted: m, mediaUploadTimeoutMs: 60 * 60_000 });
+
+    if (SEND_SUBS && job.subtitle?.url) {
+      try {
+        const srt = await api.fetchBuffer(job.subtitle.url);
+        await conn.sendMessage(ctx.from, { document: srt, mimetype: 'application/x-subrip', fileName: fileName.replace(/\.mp4$/i, `.${job.subtitle.lang || 'en'}.srt`), caption: `📝 ${job.subtitle.name || 'English'} subtitle` }, { quoted: m });
+      } catch { /* subtitle is optional */ }
+    }
+    await edit(`✅ *Sent!*\n${head}`);
+    await react(conn, m, '✅');
+  } catch (err) {
+    console.error('[movie] download/upload failed:', err?.message || err);
+    await edit(linkMsg(`⚠️ ${dl ? 'Upload to WhatsApp failed' : 'Download failed'} (${String(err?.message || 'unknown error').slice(0, 200)}). Use the link:`));
+    await react(conn, m, '⚠️');
+  } finally {
+    if (dl?.path) fs.promises.rm(dl.path, { force: true }).catch(() => {});
+    release();
+  }
+  return afterEpisode(conn, m, ctx, job);
+}
+
+/** Series: offer the next episode with the same language & quality */
+async function afterEpisode(conn, m, ctx, job) {
+  if (!job.season) return;
+  const seasons = job.detail.seasons || [];
+  const cur = seasons.find((s) => s.season === job.season);
+  let next = null;
+  if (cur && job.episode < cur.episodes) next = { season: job.season, episode: job.episode + 1 };
+  else {
+    const ns = seasons.filter((s) => s.season > job.season && s.episodes > 0).sort((a, b) => a.season - b.season)[0];
+    if (ns) next = { season: ns.season, episode: 1 };
+  }
+  if (!next) return ctx.reply(`🏁 That was the last available episode of *${job.detail.title}*.`);
+  const text = `⏭ *Next:* ${job.detail.title} — ${epTag(next.season, next.episode)}\n\n*1.* 📥 Download next episode (${job.lang?.name || 'same language'}, ${job.file?.quality || 'same quality'})\n*2.* 🎞 Next episode — choose quality\n*3.* 📺 Back to episode list\n\n💬 Reply with a number.${foot()}`;
+  await ctx.sendMenu({ text }, 'movie:next', { ...job, next, file: undefined, files: undefined, preferHeight: job.file?.height });
+}
+
+function seasonsMenu(ctx, detail) {
+  const seasons = detail.seasons.filter((s) => s.episodes > 0);
+  if (!seasons.length) return ctx.reply('📭 No episodes are available for this series yet.');
+  if (seasons.length === 1) return episodesMenu(ctx, detail, seasons[0].season);
+  const rows = seasons.map((s, i) => `*${i + 1}.* Season ${s.season} — ${s.episodes} episode${s.episodes > 1 ? 's' : ''}${s.qualities.length ? ` · up to ${Math.max(...s.qualities)}p` : ''}`);
+  return ctx.sendMenu({ text: `📺 *${detail.title}*\n*Choose a season:*\n\n${rows.join('\n')}\n\n💬 Reply with a number (or *1.3* = season 1, episode 3).${foot()}` }, 'movie:seasons', { detail, seasons: seasons.map((s) => s.season) });
+}
+
+function episodesMenu(ctx, detail, season) {
+  const s = detail.seasons.find((x) => x.season === season);
+  if (!s || !s.episodes) return ctx.reply(`📭 Season ${season} has no episodes available.`);
+  const nums = Array.from({ length: s.episodes }, (_, i) => i + 1);
+  const grid = [];
+  for (let i = 0; i < nums.length; i += 5) grid.push(nums.slice(i, i + 5).map((n) => `E${pad2(n)}`).join('  '));
+  const text = `📺 *${detail.title}* — Season ${season}\n🎞 ${s.episodes} episodes${s.qualities.length ? ` · ${s.qualities.sort((a, b) => b - a).map((q) => q + 'p').join('/')}` : ''}\n\n${grid.join('\n')}\n\n💬 *Reply with an episode number* (e.g. 1). Reply again with another number for the next one — one by one.${foot()}`;
+  return ctx.sendMenu({ text }, 'movie:episodes', { detail, season, max: s.episodes });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Reply handlers (lib/replySession.js)
+// ═══════════════════════════════════════════════════════════════════════════
+onReply('movie:list', async (conn, mek, m, ctx, sel) => {
+  const d = sel.data;
+  if (/^(n|next|more|>)$/.test(sel.lower)) {
+    if (!d.hasMore) return ctx.reply('📄 No more pages.').then(() => false);
+    return showResults(conn, m, ctx, { mode: d.mode, query: d.query, page: d.page + 1, trendingType: d.trendingType });
+  }
+  if (/^(p|prev|previous|back|<)$/.test(sel.lower)) {
+    if (d.page <= 1) return ctx.reply('📄 You are already on the first page.').then(() => false);
+    return showResults(conn, m, ctx, { mode: d.mode, query: d.query, page: d.page - 1, trendingType: d.trendingType });
+  }
+  const item = sel.num && d.items[sel.num - 1];
+  if (!item) { await ctx.reply(`⚠️ Reply with a number from 1 to ${d.items.length}${d.hasMore ? ', or *next*' : ''}.`); return false; }
+  return showDetails(conn, m, ctx, item.id, item);
+});
+
+onReply('movie:detail', async (conn, mek, m, ctx, sel) => {
+  const { detail, options } = sel.data;
+  const action = sel.num ? options[sel.num - 1] : options.find((o) => o.startsWith(sel.lower));
+  if (!action) { await ctx.reply(`⚠️ Reply with a number from 1 to ${options.length}.`); return false; }
+
+  switch (action) {
+    case 'download': return chooseLanguage(conn, m, ctx, { action: 'download', detail });
+    case 'stream':   return chooseLanguage(conn, m, ctx, { action: 'stream', detail });
+    case 'episodes': return seasonsMenu(ctx, detail);
+    case 'trailer': {
+      const t = detail.trailer;
+      if (!t) return ctx.reply('🎞 No trailer available.');
+      await react(conn, m, '🎞');
+      if (t.size && t.size > MAX_TRAILER_BYTES) return ctx.reply(`🎞 *${detail.title}* trailer:\n${t.url}`);
+      try {
+        await conn.sendMessage(ctx.from, { video: { url: t.url }, mimetype: 'video/mp4', caption: `🎞 *${detail.title}* — Official Trailer${t.duration ? ` (${fmtDuration(t.duration)})` : ''}${foot()}` }, { quoted: m });
+      } catch {
+        await ctx.reply(`🎞 *${detail.title}* trailer:\n${t.url}`);
+      }
+      return react(conn, m, '✅');
+    }
+    case 'poster': {
+      const pics = [detail.cover, detail.still].filter(Boolean);
+      if (!pics.length) return ctx.reply('🖼 No poster available.');
+      for (const [i, url] of pics.entries()) {
+        await conn.sendMessage(ctx.from, { image: { url }, caption: `🖼 *${detail.title}* — ${i ? 'Still (HD)' : 'Poster'}` }, { quoted: m }).catch(() => ctx.reply(url));
+      }
+      return;
+    }
+    case 'cast': {
+      if (!detail.stars.length) return ctx.reply('👥 No cast information available.');
+      const rows = detail.stars.slice(0, 20).map((s) => `• *${s.name}*${s.role ? ` — ${s.role}` : ''}`);
+      return ctx.reply(`👥 *${detail.title}* — Cast & crew\n\n${rows.join('\n')}${foot()}`);
+    }
+  }
+  return false;
+});
+
+onReply('movie:seasons', async (conn, mek, m, ctx, sel) => {
+  const { detail, seasons } = sel.data;
+  // "1.3" → season #1 in the list, episode 3
+  const season = seasons[(sel.nums[0] || 0) - 1];
+  if (!season) { await ctx.reply(`⚠️ Reply with a number from 1 to ${seasons.length}.`); return false; }
+  if (sel.nums.length > 1) {
+    const s = detail.seasons.find((x) => x.season === season);
+    const ep = sel.nums[1];
+    if (!ep || ep > s.episodes) { await ctx.reply(`⚠️ Season ${season} has ${s.episodes} episodes.`); return false; }
+    return chooseLanguage(conn, m, ctx, { action: 'download', detail, season, episode: ep });
+  }
+  return episodesMenu(ctx, detail, season);
+});
+
+onReply('movie:episodes', async (conn, mek, m, ctx, sel) => {
+  const { detail, season, max } = sel.data;
+  const ep = sel.num;
+  if (!ep || ep < 1 || ep > max) { await ctx.reply(`⚠️ Reply with an episode number from 1 to ${max}.`); return false; }
+  return chooseLanguage(conn, m, ctx, { action: 'download', detail, season, episode: ep });
+});
+
+onReply('movie:lang', async (conn, mek, m, ctx, sel) => {
+  const lang = sel.num && sel.data.langs[sel.num - 1];
+  if (!lang) { await ctx.reply(`⚠️ Reply with a number from 1 to ${sel.data.langs.length}.`); return false; }
+  return chooseQuality(conn, m, ctx, { ...sel.data, langs: undefined, lang });
+});
+
+onReply('movie:quality', async (conn, mek, m, ctx, sel) => {
+  const file = sel.num && sel.data.files[sel.num - 1];
+  if (!file) { await ctx.reply(`⚠️ Reply with a number from 1 to ${sel.data.files.length}.`); return false; }
+  return deliver(conn, m, ctx, { ...sel.data, files: undefined, file });
+});
+
+onReply('movie:next', async (conn, mek, m, ctx, sel) => {
+  const d = sel.data;
+  if (sel.num === 1) { sel.close(); return chooseQuality(conn, m, ctx, { ...d, ...d.next, next: undefined }); }
+  if (sel.num === 2) { sel.close(); return chooseQuality(conn, m, ctx, { ...d, ...d.next, next: undefined, preferHeight: undefined }); }
+  if (sel.num === 3) return episodesMenu(ctx, d.detail, d.next.season);
+  await ctx.reply('⚠️ Reply 1, 2 or 3.');
+  return false;
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Commands
+// ═══════════════════════════════════════════════════════════════════════════
+const help = (p) => `🎬 *AWAN-MD Movie Hub*
+
+• *${p}movie <name>* — search movies
+• *${p}series <name>* — search TV / web series
+• *${p}anime <name>* — search anime
+• *${p}trending* [movies | series] — trending now
+• *${p}mvinfo <id>* — open a title by its id
+
+*How it works:* reply to the bot's message with a number.
+Results → details (poster, rating, languages) → download / stream / trailer / poster.
+Series → season → episode → language → quality → file arrives as a document.${foot()}`;
+
+function searchCmd(pattern, alias, mode, desc) {
+  cmd({ pattern, alias, desc, category: CAT, react: MODES[mode].emoji, filename: __filename }, async (conn, mek, m, ctx) => {
+    const q = (ctx.q || '').trim();
+    if (!q) return ctx.reply(help(ctx.prefix));
+    try {
+      await showResults(conn, m, ctx, { mode, query: q.slice(0, 80) });
+    } catch (e) {
+      await ctx.reply(`❌ ${e.message}`);
+      return false;
+    }
+  });
+}
+
+searchCmd('movie', ['mv', 'film', 'movies'], 'movie', 'Search & download movies (reply with numbers)');
+searchCmd('series', ['tv', 'tvshow', 'webseries', 'season'], 'series', 'Search & download TV / web series episode by episode');
+searchCmd('anime', ['animes'], 'anime', 'Search & download anime');
+
+cmd({ pattern: 'trending', alias: ['popular', 'trendingmovie'], desc: 'Trending movies & series', category: CAT, react: '🔥', filename: __filename }, async (conn, mek, m, ctx) => {
+  const a = (ctx.q || '').toLowerCase();
+  const type = /movie|film/.test(a) ? 1 : /series|tv|show/.test(a) ? 2 : 0;
+  try { await showResults(conn, m, ctx, { mode: 'all', query: '', trendingType: type }); }
+  catch (e) { await ctx.reply(`❌ ${e.message}`); return false; }
+});
+
+cmd({ pattern: 'mvinfo', alias: ['movieinfo', 'mvid'], desc: 'Open a movie/series by its subjectId', category: CAT, filename: __filename }, async (conn, mek, m, ctx) => {
+  const id = (ctx.q || '').replace(/\D/g, '');
+  if (!id) return ctx.usage('mvinfo 3992515881552203432');
+  try { await showDetails(conn, m, ctx, id); }
+  catch (e) { await ctx.reply(`❌ ${e.message}`); return false; }
+});
+
+cmd({ pattern: 'movieapi', alias: ['mvkey', 'moviehealth'], desc: 'Movie API / proxy / disk health check', category: CAT, ownerOnly: true, filename: __filename }, async (conn, mek, m, ctx) => {
+  const L = ['🩺 *Movie system check*', ''];
+  try {
+    const t = Date.now();
+    const r = await api.search('Titanic', 1, 4, 'MOVIES');
+    L.push(`✅ API ${api.API_BASES[0]} — ${r.items.length} results (${Date.now() - t} ms)`);
+    const it = r.items.find((x) => x.type === api.TYPE.MOVIE) || r.items[0];
+    const src = await api.sources(it.id, it.detailPath, 0, 0, { fresh: true });
+    const f = src.mp4[src.mp4.length - 1];
+    L.push(`✅ Media — ${src.mp4.map((x) => x.quality).join(', ')} · ${src.subtitles.length} subtitles`);
+    for (const c of api.candidates(f)) {
+      const p = await api.probe(c.url, c.kind);
+      L.push(`${p.ok ? '✅' : '❌'} ${c.kind} link — ${p.ok ? `HTTP ${p.status}, ${fmtBytes(p.size)}, range ${p.ranges ? 'yes' : 'no'}` : p.error}`);
+    }
+  } catch (e) { L.push(`❌ ${e.message}`); }
+  const free = await api.freeDiskBytes(require('os').tmpdir());
+  L.push('', `💾 Free disk: ${Number.isFinite(free) ? fmtBytes(free) : 'unknown'} · Proxy: ${api.PROXY_BASE}`);
+  L.push(`📦 Max document: ${fmtBytes(MAX_DOC_BYTES)} · Parallel downloads: ${MAX_PARALLEL}`);
+  await ctx.reply(L.join('\n'));
+});
+
+// remove leftovers from crashes/restarts (files older than 6 h)
+api.cleanupTmp().catch(() => {});
+
+module.exports = { relevance, refine, norm, cleanTitle };
