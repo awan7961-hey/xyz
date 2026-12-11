@@ -4,7 +4,7 @@
 const { cmd } = require('../cmd');
 const crypto = require('crypto');
 const dl = require('../lib/downloader');
-const media = require('../lib/media');
+const media = require('../lib/downloader').media;
 
 const pick = (a) => a[crypto.randomInt(a.length)];
 const gen = (pattern, desc, fn, alias = [], category = 'fun') =>
@@ -125,7 +125,7 @@ async function fetchFromZahidReaction(reaction) {
 
 const REACT = [
   'hug', 'kiss', 'pat', 'slap', 'cry', 'sleep', 'bite', 'poke', 'tickle', 'highfive',
-  'wink', 'dance', 'cuddle', 'smile', 'blush', 'wave', 'kill', 'kick', 'lick', 'nom',
+  'wink', 'dance', 'cuddle', 'smile', 'blush', 'wave', 'kill', 'lick', 'nom',   // 'kick' hataya: group wala .kick pehle load hota tha, ye ignore ho raha tha
   'bonk', 'yeet', 'happy', 'punch', 'shoot', 'shrug', 'stare', 'think', 'thumbsup', 'nod',
 ];
 
