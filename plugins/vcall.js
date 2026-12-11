@@ -1,0 +1,299 @@
+// plugins/vcall.js — .vping  .vcall  .vcallend   (AWAN-MD: cmd, ownerOnly)
+console.log("[vcall] file load start");
+
+const path = require("path");
+const fs = require("fs");
+const os = require("os");
+const { cmd } = require("../cmd");
+
+// ===== SETTINGS (yahan se badal sakte hain) =====
+const MAX_PARALLEL = 5;                                   // ek saath max kitne logon ko call
+const CALL_GAP_MS = Number(process.env.VCALL_GAP_MS) || 1500; // do calls ke beech gap (ban se bachne ke liye)
+const DEFAULT_CC = "92";                                  // 03xx... number ke aage lagne wala country code
+
+// Video canvas (16 ke multiple rakhein). Portrait = 9:16 full screen.
+// Zyada saaf chahiye to 720x1280 kar dein, lekin server par CPU zyada lagta hai (Heroku par atak sakti hai).
+const VIDEO_FPS = 24;
+const PORTRAIT = { width: 576, height: 1024 };   // 9:16
+const LANDSCAPE = { width: 1024, height: 576 };  // 16:9
+const SQUARE = { width: 576, height: 576 };
+
+// ---- ffmpeg: npm wala binary PATH mein (buildpack ki zaroorat nahi) ----
+let FFPROBE_PATH = "ffprobe";
+let FFMPEG_BIN = "ffmpeg";
+try {
+  const ff = require("@ffmpeg-installer/ffmpeg").path;
+  FFMPEG_BIN = ff;
+  process.env.PATH = path.dirname(ff) + path.delimiter + process.env.PATH;
+} catch (e) { console.log("[vcall] ffmpeg-installer nahi mila:", e.message); }
+try { FFPROBE_PATH = require("@ffprobe-installer/ffprobe").path; } catch {} // optional
+
+// ---- video ka asli size (ffprobe ke baghair, ffmpeg -i se) ----
+function probeVideoSize(file) {
+  return new Promise((resolve) => {
+    require("child_process").execFile(FFMPEG_BIN, ["-hide_banner", "-i", file], { timeout: 10000 }, (err, stdout, stderr) => {
+      const text = String(stderr || (err && err.stderr) || "");
+      const line = text.split("\n").find((l) => /Stream #.*Video:/.test(l)) || "";
+      const m = line.match(/[\s,](\d{2,5})x(\d{2,5})[\s,\[]/);
+      if (!m) return resolve(null);
+      let w = +m[1], h = +m[2];
+      // phone ki video aksar 90 degree rotate metadata ke saath hoti hai (ffmpeg usay khud seedha kar deta hai)
+      const rot = text.match(/rotat\w*\D+(-?\d+(?:\.\d+)?)/i);
+      if (rot && Math.abs(Math.round(+rot[1])) % 180 === 90) [w, h] = [h, w];
+      resolve({ w, h });
+    });
+  });
+}
+
+// source ki shakl ke hisaab se canvas: portrait -> portrait, landscape -> landscape (kaali patti nahi)
+function pickVideoConfig(dims) {
+  let c = PORTRAIT; // size na mile to portrait (WhatsApp videos aksar portrait hoti hain)
+  if (dims) {
+    if (dims.w > dims.h * 1.05) c = LANDSCAPE;
+    else if (dims.h > dims.w * 1.05) c = PORTRAIT;
+    else c = SQUARE;
+  }
+  return { width: c.width, height: c.height, frameRate: VIDEO_FPS };
+}
+
+// ---- HIROBOT ka voip module (ESM -> dynamic import) ----
+let VoipClass = null;
+async function loadVoip() {
+  if (!VoipClass) {
+    const file = path.join(__dirname, "../lib/voip/index.js");
+    if (!fs.existsSync(file)) throw new Error("lib/voip/index.js nahi mili (lib/voip folder upload nahi hua)");
+    const mod = await import(require("url").pathToFileURL(file).href);
+    VoipClass = mod.default;
+  }
+  return VoipClass;
+}
+const voipByConn = new WeakMap();
+async function getVoip(conn) {
+  let v = voipByConn.get(conn);
+  if (!v) {
+    const Voip = await loadVoip();
+    v = new Voip(conn, { voipLogLevel: "info", ffprobePath: FFPROBE_PATH, maxConcurrentCalls: MAX_PARALLEL });
+    voipByConn.set(conn, v);
+  }
+  return v;
+}
+
+const activeCalls = new Map(); // chat -> [ { call, number } ]
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---- audio ko bar bar chalana (video khud loop hoti hai) ----
+function enableAudioLoop(voip, call) {
+  try {
+    const s = voip.coordinator?.manager?.calls?.get(call.callId);
+    if (s?.audioEngine?.setLoopMode) {
+      s.audioEngine.setLoopMode(true);
+      console.log("[vcall] audio loop ON:", call.callId);
+    } else console.log("[vcall] audio loop: call session nahi mili");
+  } catch (e) { console.log("[vcall] audio loop set fail:", e.message); }
+}
+
+// ---- command se numbers + flags nikalna ----
+function parseTargets(args, mentioned) {
+  const flags = { audio: false, once: false };
+  const numbers = [];
+  const skipped = [];
+  const add = (raw) => {
+    let n = String(raw).replace(/\D/g, "");
+    if (!n) return;
+    if (n.startsWith("0") && n.length >= 10 && n.length <= 11) n = DEFAULT_CC + n.slice(1); // 03001234567 -> 923001234567
+    if (n.length < 8 || n.length > 15) { skipped.push(String(raw)); return; }
+    if (!numbers.includes(n)) numbers.push(n);
+  };
+  for (const tok of args.join(" ").split(/[\s,]+/).filter(Boolean)) {
+    const t = tok.toLowerCase();
+    if (t === "audio") flags.audio = true;
+    else if (t === "once") flags.once = true;
+    else if (t === "loop") { /* default hai */ }
+    else if (t.startsWith("@")) { /* mention ka text, neeche mentionedJid se aayega */ }
+    else if (/\d/.test(t)) add(t);
+  }
+  for (const j of mentioned || []) {
+    const s = String(j);
+    if (s.endsWith("@s.whatsapp.net")) add(s.split("@")[0].split(":")[0]);
+    else skipped.push("mention(" + s.split("@")[0] + ")");
+  }
+  return { numbers, flags, skipped };
+}
+
+// ---- reply ki hui video/audio save karna ----
+function getQuotedNode(m, mek) {
+  let q = m?.quoted?.message || null;
+  if (!q) {
+    const msg = mek?.message || {};
+    q = msg[Object.keys(msg)[0]]?.contextInfo?.quotedMessage || null;
+  }
+  if (!q) return null;
+  return q.ephemeralMessage?.message || q.viewOnceMessage?.message || q.viewOnceMessageV2?.message?.viewOnceMessage || q;
+}
+
+async function saveQuotedMedia(m, mek) {
+  const q = getQuotedNode(m, mek);
+  console.log("[vcall] quoted keys:", q ? Object.keys(q) : null);
+  if (!q) return null;
+  let kind = null, node = null;
+  if (q.videoMessage) { kind = "video"; node = q.videoMessage; }
+  else if (q.audioMessage) { kind = "audio"; node = q.audioMessage; }
+  else if (q.documentMessage && /^(video|audio)\//.test(q.documentMessage.mimetype || "")) {
+    kind = q.documentMessage.mimetype.startsWith("video") ? "video" : "audio";
+    node = q.documentMessage;
+  }
+  if (!node) return null;
+
+  const { downloadContentFromMessage } = require("wahab-baileys");
+  const stream = await downloadContentFromMessage(node, kind);
+  const chunks = [];
+  for await (const c of stream) chunks.push(c);
+  const buf = Buffer.concat(chunks);
+  console.log("[vcall] downloaded", kind, buf.length, "bytes");
+  if (!buf.length) throw new Error("Media download nahi hui.");
+  const file = path.join(os.tmpdir(), `vcall_${kind}_${Date.now()}${kind === "video" ? ".mp4" : ".mp3"}`);
+  fs.writeFileSync(file, buf);
+  return { file, kind };
+}
+
+// ---------------- .vping (test) ----------------
+cmd({
+  pattern: "vping",
+  desc: "vcall plugin test",
+  category: "owner",
+  ownerOnly: true,
+  filename: __filename
+}, async (conn, mek, m, ctx) => {
+  console.log("[vcall] VPING FIRED");
+  await ctx.reply("✅ vcall plugin load hai. voip: " + fs.existsSync(path.join(__dirname, "../lib/voip/index.js")));
+});
+
+// ---------------- .vcall ----------------
+// video par reply:  .vcall 923001234567
+// audio par reply:  .vcall 923001234567 audio      (video par reply + "audio" = sirf awaaz)
+// kai log:          .vcall 923001111111 923002222222 03003333333
+// ek baar chalao:   .vcall 923001234567 once       (sirf audio ke liye; video hamesha loop hoti hai)
+cmd({
+  pattern: "vcall",
+  alias: ["videocall"],
+  desc: "Reply ki hui video/audio ko call par play karo (loop, multi-user)",
+  category: "owner",
+  ownerOnly: true,
+  react: "📞",
+  filename: __filename
+}, async (conn, mek, m, ctx) => {
+  const { args = [], reply, isOwner, mentionedJid } = ctx;
+  console.log("[vcall] VCALL FIRED | args:", args, "| isOwner:", isOwner);
+  const chat = m.chat;
+  try {
+    if (!isOwner) return reply("❌ Sirf owner use kar sakta hai.");
+
+    const { numbers, flags, skipped } = parseTargets(args, mentionedJid);
+    if (!numbers.length) {
+      return reply(
+        "❌ Use:\n• Video/audio par reply karke:\n  .vcall 923001234567\n• Kai log:\n  .vcall 923001111111 923002222222\n• Sirf awaaz:  .vcall 923001234567 audio\n• Audio sirf ek baar:  .vcall 923001234567 once\n• Band:  .vcallend  (ya .vcallend 923001234567)"
+      );
+    }
+    if ((activeCalls.get(chat) || []).length) return reply("⚠️ Is chat mein call chal rahi hai. Pehle .vcallend likhein.");
+
+    const extra = numbers.length > MAX_PARALLEL ? numbers.splice(MAX_PARALLEL) : [];
+
+    const saved = await saveQuotedMedia(m, mek);
+    if (!saved) return reply("❌ Pehle kisi video ya audio par reply karke command likhein.");
+
+    let media = saved.file;
+    if (flags.audio && saved.kind === "video") {
+      const a = saved.file.replace(/\.mp4$/, "_a.mp3");
+      fs.copyFileSync(saved.file, a);
+      media = a;
+    }
+    const isAudio = media.endsWith(".mp3");
+    let videoCfg;
+    if (!isAudio) {
+      const dims = await probeVideoSize(media);
+      videoCfg = pickVideoConfig(dims);
+      console.log("[vcall] video source:", dims, "-> canvas:", videoCfg);
+    }
+    const loopAudio = isAudio && !flags.once;
+
+    let remaining = numbers.length;
+    const cleanup = () => { for (const f of new Set([saved.file, media])) { try { fs.unlinkSync(f); } catch {} } };
+    const finishOne = () => { if (--remaining <= 0) cleanup(); };
+
+    const list = [];
+    activeCalls.set(chat, list);
+    const multi = numbers.length > 1;
+
+    let head = `📞 ${numbers.length} ko call ho rahi hai (${isAudio ? "audio" : "video " + videoCfg.width + "x" + videoCfg.height}${isAudio ? (loopAudio ? ", bar bar" : ", ek baar") : ", bar bar"}):\n${numbers.join(", ")}`;
+    if (extra.length) head += `\n⚠️ Sirf ${MAX_PARALLEL} tak ek saath. Ye chhor diye: ${extra.join(", ")}`;
+    if (skipped.length) head += `\n⚠️ Ye number galat/na-qabil-e-istemal the: ${skipped.join(", ")}`;
+    await reply(head);
+
+    const voip = await getVoip(conn).catch((e) => { throw e; });
+
+    for (let i = 0; i < numbers.length; i++) {
+      const number = numbers[i];
+      if (i > 0) await sleep(CALL_GAP_MS);
+      try {
+        // autoDowngrade:false -> samne wala camera on/off kare (DP aaye), hamari video chalti rahegi
+        const call = await voip.call(number, media, videoCfg, { autoEndCall: !loopAudio, autoDowngrade: false });
+        const entry = { call, number };
+        list.push(entry);
+        if (loopAudio) enableAudioLoop(voip, call);
+
+        if (!multi) call.on("ringing", () => reply(`🔔 ${number}: ringing...`));
+        call.on("connected", () => {
+          if (loopAudio) enableAudioLoop(voip, call);
+          reply(`✅ ${number}: connect ho gayi, play ho raha hai.`);
+        });
+        call.on("ended", (reason) => {
+          const arr = activeCalls.get(chat) || [];
+          const k = arr.indexOf(entry);
+          if (k >= 0) arr.splice(k, 1);
+          if (!arr.length) activeCalls.delete(chat);
+          reply(reason === "declined" ? `❌ ${number} ne call decline ki.` : `📴 ${number}: call khatam (${reason}).`);
+          finishOne();
+        });
+        call.on("error", (err) => {
+          const msg = err?.message || String(err);
+          console.log("[vcall] call error:", number, msg);
+          if (/Safety timeout/i.test(msg)) return; // lambi call par aane wala andruni alarm, ignore
+          reply(`⚠️ ${number}: ${msg}`);
+        });
+      } catch (e) {
+        console.error("[vcall] call fail:", number, e);
+        reply(`❌ ${number}: call fail: ${e?.message || e}`);
+        finishOne();
+      }
+    }
+    if (!list.length) activeCalls.delete(chat);
+  } catch (e) {
+    console.error("[vcall] error:", e);
+    activeCalls.delete(chat);
+    reply("❌ Error: " + (e?.message || e));
+  }
+});
+
+// ---------------- .vcallend ----------------
+// .vcallend              -> is chat ki sab calls band
+// .vcallend 923001234567 -> sirf us number ki call band
+cmd({
+  pattern: "vcallend",
+  desc: "Chalti call(s) band karo",
+  category: "owner",
+  ownerOnly: true,
+  react: "📴",
+  filename: __filename
+}, async (conn, mek, m, ctx) => {
+  console.log("[vcall] VCALLEND FIRED");
+  const list = activeCalls.get(m.chat) || [];
+  if (!list.length) return ctx.reply("ℹ️ Is chat mein koi call nahi chal rahi.");
+  const want = (ctx.args?.[0] || "").replace(/\D/g, "");
+  const targets = want ? list.filter((e) => e.number.endsWith(want.replace(/^0/, ""))) : [...list];
+  if (!targets.length) return ctx.reply("ℹ️ Ye number is chat ki active calls mein nahi hai.");
+  const res = await Promise.allSettled(targets.map((e) => e.call.hangup()));
+  const bad = res.filter((r) => r.status === "rejected").length;
+  ctx.reply(`📴 ${targets.length - bad} call band ki ja rahi hain.` + (bad ? ` (${bad} fail)` : ""));
+});
+
+console.log("[vcall] file load done (vping, vcall, vcallend)");
