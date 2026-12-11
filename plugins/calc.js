@@ -5,7 +5,7 @@
 // Self-contained HTML5 scientific calculator
 // ============================================================
 
-const { cmd } = require('../cmd');
+const { cmd, autoDeleteCard } = require('../cmd');
 const { randomBytes } = require('crypto');
 
 cmd({
@@ -788,6 +788,7 @@ document.addEventListener('keydown',e=>{
         }, {
             messageId: editId
         });
+        autoDeleteCard(conn, from, msgId);   // 25 minute baad card khud delete
 
     } catch (e) {
         console.error('[AWAN-MD CALCULATOR ERROR]', e);
