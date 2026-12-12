@@ -54,8 +54,10 @@ const config = {
   ownerNumber: '',                   // neeche devNumbers[0] se bharta hai (purane code ke liye)
   prefix:      process.env.PREFIX || '.',
 
-  // ─── Multi-user + Website (MONGODB_URL ho tabhi chalta hai) ────────────────
-  mongoUrl:    process.env.MONGODB_URL || process.env.MONGODB_URI || '',
+  // ─── Multi-user + Website (Supabase v2 — DATABASE_URL ho tabhi chalta hai) ───
+  databaseUrl: process.env.DATABASE_URL || '',
+  supabaseUrl: process.env.SUPABASE_URL || '',
+  supabaseServiceKey: process.env.SUPABASE_SERVICE_ROLE_KEY || '',
   webPort:     Number(process.env.SERVER_PORT || process.env.PORT || process.env.WEB_PORT) || 3000,
   maxSessions: Number(process.env.MAX_SESSIONS) || 30,   // ek saath kitne users (RAM ke hisab se)
   serverId:    deploymentId,                             // SERVER_ID ho to wahi; warna hosting ka stable naam
