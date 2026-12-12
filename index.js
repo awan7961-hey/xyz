@@ -1,10 +1,10 @@
 // index.js — bot yahin se start hota hai (npm start)
-//   1) MongoDB connect (ho to)   2) pairing website   3) purane users wapas online
+//   1) Supabase connect (DATABASE_URL lazmi)   2) pairing website   3) purane users wapas online
 
 'use strict';
 
 const chalk = require('chalk');
-require('./lib/mongodb').safe.install();     // decrypt ka shor band + unhandled errors se bot nahi girta (sab se pehle)
+require('./lib/supabase').safe.install();     // decrypt ka shor band + unhandled errors se bot nahi girta (sab se pehle)
 const cfg   = require('./config');
 const cmd   = require('./cmd');
 
@@ -21,22 +21,19 @@ console.log(chalk.yellow(`  [Prefix]   "${cfg.prefix}"`));
 console.log(chalk.yellow(`  [Commands] ${cmd.getPluginCount()} loaded\n`));
 
 (async () => {
-  const mongo    = require('./lib/mongodb').mongo;
-  const database = require('./lib/mongodb').database;
-  const sessions = require('./lib/mongodb').sessions;
+  const supabase = require('./lib/supabase').supabase;
+  const database = require('./lib/supabase').database;
+  const sessions = require('./lib/supabase').sessions;
 
-  // ── MongoDB (login ka backup + settings) ───────────────────────────────────
-  if (cfg.mongoUrl) {
-    try {
-      await mongo.connect();
-      database.useMongo(mongo.col('settings'));
-      console.log(chalk.green('[AWAN-MD] 🍃 MongoDB connected'));
-    } catch (e) {
-      console.error(chalk.red(`[AWAN-MD] ❌ MongoDB connect nahi hua: ${e.message}`));
-      console.error(chalk.red('          MONGODB_URL check karo. Bina MongoDB ke redeploy par login ud jayega.'));
-    }
-  } else {
-    console.warn(chalk.yellow('[AWAN-MD] ⚠️ MONGODB_URL nahi hai — redeploy par login ud jayega (sirf local session/ folder).'));
+  // ── Supabase (login ka backup + settings) — DATABASE_URL lazmi hai ──────────
+  try {
+    await supabase.connect();
+    database.useSupabase(supabase.col('settings'));
+    console.log(chalk.green('[AWAN-MD] 🟢 Supabase (Postgres) connected'));
+  } catch (e) {
+    console.error(chalk.red(`[AWAN-MD] ❌ Supabase connect nahi hua: ${e.message}`));
+    console.error(chalk.red('          DATABASE_URL check karo (Transaction pooler, port 6543). Bina database ke redeploy par login ud jayega.'));
+    process.exit(1);
   }
 
   // ── Website + linked users ─────────────────────────────────────────────────
@@ -49,7 +46,7 @@ console.log(chalk.yellow(`  [Commands] ${cmd.getPluginCount()} loaded\n`));
   process.exit(1);
 });
 
-// Band hote waqt: sockets ka data Mongo me likho aur leases chhor do (doosra server foran utha le)
+// Band hote waqt: sockets ka data Supabase me likho aur leases chhor do (doosra server foran utha le)
 let stopping = false;
 const stop = async (sig) => {
   if (stopping) return;
@@ -58,9 +55,9 @@ const stop = async (sig) => {
   const t = setTimeout(() => process.exit(0), 9000);    // Heroku 30 sec deta hai; 9 sec me sab likh kar band
   t.unref();
   try {
-    await require('./lib/mongodb').sessions.shutdown();         // sockets band + auth keys Mongo me + leases chhor do
-    await require('./lib/mongodb').database.flushAll();         // users ki settings
-    await require('./lib/mongodb').mongo.close();
+    await require('./lib/supabase').sessions.shutdown();         // sockets band + auth keys Supabase me + leases chhor do
+    await require('./lib/supabase').database.flushAll();         // users ki settings
+    await require('./lib/supabase').supabase.close();
   } catch { /* theek hai */ }
   process.exit(0);
 };
