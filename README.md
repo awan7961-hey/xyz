@@ -8,7 +8,7 @@ Node.js **22+** chahiye (package.json me set hai).
 npm install
 npm start
 ```
-Variables (Railway → Variables, ya local `.env`): `MONGODB_URL` zaroori hai — baqi `.env.example` me.
+Variables (Heroku → Config Vars, ya local `.env`): `DATABASE_URL`, `SUPABASE_URL` aur `SUPABASE_SERVICE_ROLE_KEY` zaroori hain — baqi `.env.example` me.
 Railway → Settings → Networking → **Generate Domain** — wahi tumhari pairing website hai.
 
 ## Pairing (website)
@@ -60,7 +60,7 @@ AWAN-MD/
 ├── lib/            ← saari functions
 │   ├── connection.js   ek number ka WhatsApp socket (Arslan-MD jaisi settings)
 │   ├── sessions.js     pairing, auto-restart, restore (Arslan-MD jaisa flow)
-│   ├── mongo.js        MongoDB: login ka backup
+│   ├── supabase.js     Supabase Postgres: login ka backup (v2, Mongo nahi)
 │   ├── media.js        media ka format theek karta hai (audio → OGG Opus, video → mp4, image → jpeg)
 │   ├── web.js          website ka server (/code, /status, /ping)
 │   ├── automation.js   hamesha chalne wale features (antidelete, status, antilink…)
@@ -77,7 +77,7 @@ AWAN-MD/
 ```
 
 ## Login kaise mehfooz rehta hai
-Har number ka `creds.json` MongoDB me backup hota hai. Redeploy ke baad bot MongoDB se login wapas laata hai aur khud connect ho jata hai.
+Har number ka `creds.json` Supabase Postgres (`auth` table) me backup hota hai. Redeploy ke baad bot Supabase se login wapas laata hai aur khud connect ho jata hai.
 Phone se *Linked Devices → Log out* karo to us number ka session khud saaf ho jata hai; dobara website se pair karo.
 Console me har step likha aata hai (`📲 Pairing request`, `🔑 Pairing Code`, `🎉 Naya user link ho gaya`).
 
@@ -103,7 +103,7 @@ Extra flags (optional): `ownerOnly`, `rootOnly`, `devOnly`, `groupOnly`, `privat
 Plugin me lib ki cheez chahiye to wahin path likho, jaise `require('../lib/functions')`.
 
 ## Har user ki apni settings
-Har linked number ki settings alag save hoti hain (MongoDB `settings` collection, ya bina MongoDB ke `data/store.json`).
+Har linked number ki settings alag save hoti hain (Supabase `settings` table, ya bina database ke `data/store.json`).
 Restart, redeploy, unlink aur dobara link — kisi se bhi saaf nahi hotin (sirf `.resetsettings confirm`).
 Default values `config.js` → `defaults` me hain (ya `.env.example` wale naam). Chat se (owner / sudo):
 
@@ -150,16 +150,16 @@ Code me padhne ke liye `db.get('keyName')`, likhne ke liye `db.set('keyName', va
 - `POLLINATIONS_KEY` — `.ai .deepseek .flux` (enter.pollinations.ai)
 
 ## GitHub par upload
-`.gitignore` pehle se `.env`, `session/`, `data/` ko bahar rakhta hai — inhe kabhi upload mat karna (MongoDB ka password `.env` me hota hai).
+`.gitignore` pehle se `.env`, `session/`, `data/` ko bahar rakhta hai — inhe kabhi upload mat karna (Supabase ka password / keys `.env` me hoti hain).
 
 ---
 
 ## 🖥️ Multi-server (v2 cluster system)
 
 - Har server (Heroku app / Railway service / panel) ke **Config Vars** me EK BAAR alag `SERVER_ID` (srv1, srv2 … srv100). `.env` me kabhi nahi.
-- `MONGODB_URL` aur `CONTROL_KEY` SAARE servers par same.
+- `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` aur `CONTROL_KEY` SAARE v2 servers par same.
 - Jo number jis server par pair hua (home), restart / update ke baad wahin chalta hai.
 - Home server 2 min band → doosra server mehman ban kar chalata hai; home wapas aaye to lauta deta hai.
 - Home server 24 ghante gayab (delete) → chalane wala server naya home.
-- Unlink (401) / ban (403) / mismatch (411) / 3 baar 440 / 6 ghante se dead session → MongoDB se khud saaf.
-- MongoDB collections: `auth`, `registry`, `servers`, `settings`, `sentmsgs` (+ purana `sessions` sirf migrate ke liye). Purane `owners`, `locks`, `pairing` khud migrate ho kar hat jate hain.
+- Unlink (401) / ban (403) / mismatch (411) / 3 baar 440 / 6 ghante se dead session → Supabase se khud saaf.
+- Supabase tables: `auth`, `registry`, `servers`, `settings`, `meta` (schema: `supabase-schema.sql`). Purana `sessions`/`sentmsgs` v2 me khaali stub hain; purane Mongo users ke liye ek-baar migration script alag se hai.
