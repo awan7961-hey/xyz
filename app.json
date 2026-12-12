@@ -13,8 +13,16 @@
       "description": "Is server ka PAKKA naam (srv1, srv2 … srv100). Har Heroku app par ALAG. Ek baar likho, phir kabhi nahi badalna. Manager ki links.json ka id bhi yahi.",
       "required": true
     },
-    "MONGODB_URL": {
-      "description": "MongoDB link. SAARE servers par SAME",
+    "DATABASE_URL": {
+      "description": "Supabase Transaction pooler connection string (port 6543). SAARE v2 servers par SAME",
+      "required": true
+    },
+    "SUPABASE_URL": {
+      "description": "Supabase Project URL (https://....supabase.co)",
+      "required": true
+    },
+    "SUPABASE_SERVICE_ROLE_KEY": {
+      "description": "Supabase service_role (Secret) key. SAARE v2 servers par SAME",
       "required": true
     },
     "CONTROL_KEY": {
