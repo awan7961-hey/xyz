@@ -142,9 +142,16 @@ const config = {
   pingTiers: { excellent: 300, good: 700 },
 
   // ─── Command ke saath lagne wale emojis ─────────────────────────────────────────────────────
+  // FIX 2026-12-13: har command par parallel react (cmd.js) — har pool me se ek RANDOM emoji
+  // lagta hai, taake har command par react dikhe. Purani single values bhi rakhi hain (compat).
   reactOnReceive: '⏳',
   reactOnSuccess: '✅',
   reactOnError:   '❌',
+  reactPools: {
+    receive: ['⏳', '⌛', '⚡', '🔄', '👀'],
+    success: ['✅', '✔️', '🎉', '👌', '💯'],
+    error:   ['❌', '✖️', '⚠️', '😞', '💔'],
+  },
 };
 
 // Global (bina user ke) jagahon ke liye: banner, website, startup log — woh bhi defaults se hi
