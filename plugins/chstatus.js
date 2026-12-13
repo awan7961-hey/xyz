@@ -58,12 +58,38 @@ const COLOR_MAP = {
 };
 const COLOR_NAMES = Object.keys(COLOR_MAP).join(', ');
 
-function readConfig() {
-    try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) || {}; } catch { return {}; }
+// FIX 2026-12-13: channel config pehle local file (data/channelstatus.json) me save hoti thi —
+// Heroku restart/redeploy par ur jati thi. Ab is bot session ki Supabase settings me hai
+// (settings table, 'chstatus' key, baqi per-user settings jaisa hi pattern). Purani local
+// file ho to ek dafa migrate ho jati hai, phir file ignore hoti hai. Behaviour waisa hi hai.
+const { database } = require('../lib/supabase');
+async function chScope(sock) {
+    const id = sock?.sessionId || '';
+    await database.load(id);
+    return database.scope(id);
 }
-function writeConfig(config) {
-    fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
+async function migrateChOnce(sock) {
+    try {
+        const scope = await chScope(sock);
+        if (scope.peek('chstatusMigrated')) return;
+        try {
+            if (fs.existsSync(CONFIG_PATH)) {
+                const fileCfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) || {};
+                if (Object.keys(fileCfg).length) scope.set('chstatus', fileCfg);
+            }
+        } catch { }
+        scope.set('chstatusMigrated', true);
+    } catch { }
+}
+async function readConfig(sock) {
+    await migrateChOnce(sock);
+    const scope = await chScope(sock);
+    const saved = scope.peek('chstatus');
+    return saved && typeof saved === 'object' ? saved : {};
+}
+async function writeConfig(sock, config) {
+    const scope = await chScope(sock);
+    scope.set('chstatus', config);
 }
 function normalizeColor(value) {
     const name = String(value || '').trim().toLowerCase();
@@ -71,22 +97,23 @@ function normalizeColor(value) {
     const hex = name.replace(/^#/, '');
     return /^[0-9a-f]{6}$/i.test(hex) ? `#${hex}` : null;
 }
-function channelSettings(jid) {
-    const value = readConfig()[jid];
+async function channelSettings(sock, jid) {
+    const value = (await readConfig(sock))[jid];
     return typeof value === 'string' ? { name: jid, color: value } : { name: value?.name || jid, color: value?.color || null };
 }
-function saveChannel(jid) {
-    const config = readConfig();
-    config[jid] = { ...channelSettings(jid), name: channelSettings(jid).name || jid };
-    writeConfig(config);
+async function saveChannel(sock, jid) {
+    const config = await readConfig(sock);
+    const cur = await channelSettings(sock, jid);
+    config[jid] = { ...cur, name: cur.name || jid };
+    await writeConfig(sock, config);
 }
-function saveColor(jid, color) {
-    const config = readConfig();
-    config[jid] = { ...channelSettings(jid), color };
-    writeConfig(config);
+async function saveColor(sock, jid, color) {
+    const config = await readConfig(sock);
+    config[jid] = { ...(await channelSettings(sock, jid)), color };
+    await writeConfig(sock, config);
 }
-function savedChannels() {
-    return Object.entries(readConfig()).map(([jid, value], index) => ({
+async function savedChannels(sock) {
+    return Object.entries(await readConfig(sock)).map(([jid, value], index) => ({
         index: index + 1,
         jid,
         name: typeof value === 'string' ? jid : value?.name || jid,
@@ -124,15 +151,21 @@ async function fetchAdminChannels(sock) {
         );
         const live = [...collectAdminChannels(response).values()]
             .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
-        if (live.length) return live.map((channel, index) => ({ ...channelSettings(channel.jid), ...channel, index: index + 1 }));
+        if (live.length) {
+            const merged = [];
+            for (let i = 0; i < live.length; i++) {
+                merged.push({ ...(await channelSettings(sock, live[i].jid)), ...live[i], index: i + 1 });
+            }
+            return merged;
+        }
     } catch (error) {
         console.warn('[channelstatus/-list] live channel query failed:', error?.message || error);
     }
-    return savedChannels();
+    return savedChannels(sock);
 }
-function colorFor(jid, inline) {
+async function colorFor(sock, jid, inline) {
     if (inline) return inline === 'random' ? randomColor() : inline;
-    const saved = channelSettings(jid).color;
+    const saved = (await channelSettings(sock, jid)).color;
     if (saved === 'random' || !saved) return randomColor();
     return normalizeColor(saved) || COLOR_MAP.purple;
 }
@@ -277,7 +310,7 @@ cmd(
                 if (!jid || (value !== 'random' && value !== 'reset' && !normalizeColor(value))) {
                     return ctx.reply(`❌ Usage: .channelstatus -color <name|random|reset> <channel number|jid>\n\nAvailable: ${COLOR_NAMES}`);
                 }
-                saveColor(jid, value === 'reset' ? null : value);
+                await saveColor(c, jid, value === 'reset' ? null : value);
                 return ctx.reply(`✅ Channel status color ${value === 'reset' ? 'reset ho gaya hai' : `${value} set ho gaya hai`} (${jid}).`);
             }
 
@@ -307,8 +340,8 @@ cmd(
             const results = [];
             for (const jid of parsed.targets) {
                 try {
-                    saveChannel(jid);
-                    sendOptions = media ? {} : { backgroundColor: colorFor(jid, inlineColor) };
+                    await saveChannel(c, jid);
+                    sendOptions = media ? {} : { backgroundColor: await colorFor(c, jid, inlineColor) };
                     await sendChannelStatus(c, jid, content, sendOptions);
                     results.push(`✅ ${jid} — Posted`);
                 } catch (error) {
@@ -332,3 +365,6 @@ cmd(
         }
     }
 );
+
+// Storage helpers export (test ke liye; command behaviour waisa hi hai)
+module.exports = { channelSettings, saveChannel, saveColor, savedChannels, readConfig, writeConfig };
