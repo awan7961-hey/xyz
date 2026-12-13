@@ -1,9 +1,10 @@
 // plugins/vcall.js — .vping  .vcall  .vcallend   (AWAN-MD v2, ownerOnly)
-//   • VoIP engine: baileys-lite ka built-in voip (self-consistent, maintained).
-//     lib/voip (vendored copy + shim) istemal NAHI hota — is liye shim me
-//     kaun si Baileys likhi hai, is se call par koi farq nahi parta.
-//   • Yehi tareeqa Zahid ke old bot (ZENYTH-MD) me chalta tha:
-//     import('baileys-lite/voip') -> new Voip(conn, ...) -> voip.call(...)
+//   • DO engines (baileys-lite README se sabit):
+//       AUDIO source -> baileys-lite/voip (built-in engine, AUDIO ONLY —
+//                         "video files are rejected", is liye video is se
+//                         kabhi nahi chalegi)
+//       VIDEO source -> lib/voip (vendored, ffmpeg H.264 engine — bot me
+//                         video bhejne ka wahid tareeqa)
 //   • Workflow: kisi audio/video par reply karke .vcall <number> likho.
 //     Video par reply = video call, audio/voice note par reply = audio call.
 
@@ -63,15 +64,21 @@ function pickVideoConfig(dims) {
   return { width: c.width, height: c.height, frameRate: VIDEO_FPS };
 }
 
-// ---- VoIP engine: baileys-lite built-in (old bot wala tareeqa) ----
-// package.json me ye "baileys-lite": "npm:@hiroosy/baileys-lite" alias se
-// install hota hai, is liye import 'baileys-lite/voip' hai —
+// ---- VoIP engines: audio aur video ke liye ALAG ----
+// baileys-lite README (khud parha): "Audio files and audio URLs work, but
+// video does not: video files are rejected" — uska built-in engine AUDIO
+// ONLY hai (ffmpeg nahi use karta). Is liye:
+//   • AUDIO source  -> baileys-lite/voip (built-in engine, audio only)
+//   • VIDEO source  -> lib/voip (vendored, ffmpeg H.264 engine — bot me
+//     video bhejne ka wahid tareeqa)
+// package.json me baileys-lite "baileys-lite": "npm:@hiroosy/baileys-lite"
+// alias se install hota hai, is liye import 'baileys-lite/voip' hai —
 // '@hiroosy/baileys-lite/voip' NAHI (wo naam node_modules me nahi hota).
-// Na mile to lib/voip fallback (purana rasta), taake plugin load to ho.
-let VoipClass = null;
+let AudioVoipClass = null;
+let VideoVoipClass = null;
 let voipSource = null;
-async function loadVoip() {
-  if (VoipClass) return VoipClass;
+async function loadAudioVoip() {
+  if (AudioVoipClass) return AudioVoipClass;
   const tries = ['baileys-lite/voip', '@hiroosy/baileys-lite/voip'];
   let lastErr = null;
   for (const spec of tries) {
@@ -79,30 +86,43 @@ async function loadVoip() {
       const mod = await import(spec);
       const cand = mod.default || mod.Voip || mod;
       if (typeof cand !== 'function') throw new Error('VoIP export is not a class/function');
-      VoipClass = cand;
-      voipSource = spec;
-      console.log('[vcall] voip engine:', spec);
-      return VoipClass;
+      AudioVoipClass = cand;
+      console.log('[vcall] audio voip engine:', spec);
+      return AudioVoipClass;
     } catch (e) { lastErr = e; }
   }
-  console.log('[vcall] baileys-lite voip nahi mila, lib/voip fallback:', lastErr && lastErr.message);
+  throw new Error('baileys-lite voip load nahi hua: ' + (lastErr && lastErr.message));
+}
+async function loadVideoVoip() {
+  if (VideoVoipClass) return VideoVoipClass;
   const file = path.join(__dirname, '../lib/voip/index.js');
   if (!fs.existsSync(file)) throw new Error('lib/voip/index.js nahi mili (lib/voip folder upload nahi hua)');
   const mod = await import(require('url').pathToFileURL(file).href);
-  VoipClass = mod.default;
-  voipSource = 'lib/voip (fallback)';
-  console.log('[vcall] voip engine: lib/voip (fallback)');
-  return VoipClass;
+  VideoVoipClass = mod.default;
+  console.log('[vcall] video voip engine: lib/voip');
+  return VideoVoipClass;
 }
 
-const voipByConn = new WeakMap();
-async function getVoip(conn) {
-  let v = voipByConn.get(conn);
+const audioVoipByConn = new WeakMap();
+const videoVoipByConn = new WeakMap();
+async function getAudioVoip(conn) {
+  let v = audioVoipByConn.get(conn);
   if (!v) {
-    const Voip = await loadVoip();
+    const Voip = await loadAudioVoip();
     v = new Voip(conn, { voipLogLevel: 'info', ffprobePath: FFPROBE_PATH, maxConcurrentCalls: MAX_PARALLEL, tmpDir: os.tmpdir() });
-    voipByConn.set(conn, v);
+    audioVoipByConn.set(conn, v);
   }
+  voipSource = 'baileys-lite/voip (audio)';
+  return v;
+}
+async function getVideoVoip(conn) {
+  let v = videoVoipByConn.get(conn);
+  if (!v) {
+    const Voip = await loadVideoVoip();
+    v = new Voip(conn, { voipLogLevel: 'info', ffprobePath: FFPROBE_PATH, maxConcurrentCalls: MAX_PARALLEL, tmpDir: os.tmpdir() });
+    videoVoipByConn.set(conn, v);
+  }
+  voipSource = 'lib/voip (video)';
   return v;
 }
 
@@ -179,7 +199,19 @@ async function saveQuotedMedia(m, mek) {
   const buf = Buffer.concat(chunks);
   console.log('[vcall] downloaded', kind, buf.length, 'bytes');
   if (!buf.length) throw new Error('Media download nahi hui.');
-  const file = path.join(os.tmpdir(), `vcall_${kind}_${Date.now()}${kind === 'video' ? '.mp4' : '.mp3'}`);
+  // Extension ASLI mimetype se — built-in audio engine extension dekh kar
+  // codec pehchanta hai (voice note Opus hota hai; usko .mp3 likhna ghalat hai).
+  let ext = '.mp3';
+  if (kind === 'video') ext = '.mp4';
+  else {
+    const mime = String(node.mimetype || '').toLowerCase();
+    if (mime.includes('ogg') || mime.includes('opus')) ext = '.ogg';
+    else if (mime.includes('wav')) ext = '.wav';
+    else if (mime.includes('flac')) ext = '.flac';
+    else if (mime.includes('aac') || mime.includes('mp4')) ext = '.m4a';
+    else if (mime.includes('mpeg') || mime.includes('mp3')) ext = '.mp3';
+  }
+  const file = path.join(os.tmpdir(), `vcall_${kind}_${Date.now()}${ext}`);
   fs.writeFileSync(file, buf);
   return { file, kind };
 }
@@ -193,7 +225,7 @@ cmd({
   filename: __filename
 }, async (conn, mek, m, ctx) => {
   console.log('[vcall] VPING FIRED');
-  await ctx.reply('✅ vcall plugin load hai. voip engine: ' + (voipSource || 'load nahi hua (pehli call par load hoga)') + '. baileys-lite installed: ' + fs.existsSync(path.join(__dirname, '../node_modules/baileys-lite/package.json')));
+  await ctx.reply('✅ vcall plugin load hai.\n• audio engine: baileys-lite/voip' + (fs.existsSync(path.join(__dirname, '../node_modules/baileys-lite/package.json')) ? ' (installed)' : ' (NOT INSTALLED!)') + '\n• video engine: lib/voip' + (fs.existsSync(path.join(__dirname, '../lib/voip/index.js')) ? ' (maujood)' : ' (NAHI MILI!)') + '\n• last used: ' + (voipSource || 'koi call nahi hui abhi'));
 });
 
 // ---------------- .vcall ----------------
@@ -235,14 +267,18 @@ cmd({
       fs.copyFileSync(saved.file, a);
       media = a;
     }
-    const isAudio = media.endsWith('.mp3');
+    // NOTE: video par reply + 'audio' flag = video ki awaaz chahiye — wo
+    // baileys-lite engine nahi kar sakta (ffmpeg chahiye), is liye video
+    // source hamesha lib/voip engine se jata hai (neeche engine select).
+    const useVideoEngine = saved.kind === 'video';
+    const isAudioCall = !useVideoEngine;
     let videoCfg;
-    if (!isAudio) {
+    if (useVideoEngine) {
       const dims = await probeVideoSize(media);
       videoCfg = pickVideoConfig(dims);
       console.log('[vcall] video source:', dims, '-> canvas:', videoCfg);
     }
-    const loopAudio = isAudio && !flags.once;
+    const loopAudio = isAudioCall && !flags.once;
 
     let remaining = numbers.length;
     const cleanup = () => { for (const f of new Set([saved.file, media])) { try { fs.unlinkSync(f); } catch {} } };
@@ -252,12 +288,14 @@ cmd({
     activeCalls.set(chat, list);
     const multi = numbers.length > 1;
 
-    let head = `📞 ${numbers.length} ko call ho rahi hai (${isAudio ? 'audio' : 'video ' + videoCfg.width + 'x' + videoCfg.height}${isAudio ? (loopAudio ? ', bar bar' : ', ek baar') : ', bar bar'}):\n${numbers.join(', ')}`;
+    const kindLabel = isAudioCall ? 'audio' : (flags.audio ? 'audio (video ki awaaz)' : 'video ' + videoCfg.width + 'x' + videoCfg.height);
+    let head = `📞 ${numbers.length} ko call ho rahi hai (${kindLabel}${isAudioCall ? (loopAudio ? ', bar bar' : ', ek baar') : ', bar bar'}):\n${numbers.join(', ')}`;
     if (extra.length) head += `\n⚠️ Sirf ${MAX_PARALLEL} tak ek saath. Ye chhor diye: ${extra.join(', ')}`;
     if (skipped.length) head += `\n⚠️ Ye number galat/na-qabil-e-istemal the: ${skipped.join(', ')}`;
     await reply(head);
 
-    const voip = await getVoip(conn).catch((e) => { throw e; });
+    // Engine select: audio source -> baileys-lite, video source -> lib/voip
+    const voip = await (useVideoEngine ? getVideoVoip(conn) : getAudioVoip(conn)).catch((e) => { throw e; });
 
     for (let i = 0; i < numbers.length; i++) {
       const number = numbers[i];
@@ -265,7 +303,7 @@ cmd({
       try {
         // autoDowngrade:false -> samne wala camera on/off kare (DP aaye), hamari video chalti rahegi
         // video:true/forceVideo:true -> old (ZENYTH) plugin wala tareeqa, video call force
-        const call = await voip.call(number, media, videoCfg, { autoEndCall: !loopAudio, autoDowngrade: false, video: !isAudio, forceVideo: !isAudio });
+        const call = await voip.call(number, media, videoCfg, { autoEndCall: !loopAudio, autoDowngrade: false, video: useVideoEngine && !flags.audio, forceVideo: useVideoEngine && !flags.audio });
         const entry = { call, number };
         list.push(entry);
         if (loopAudio) enableAudioLoop(voip, call);
