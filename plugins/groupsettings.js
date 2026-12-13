@@ -64,9 +64,9 @@ actionFeature({ pattern: 'antimentionstatus', alias: ['antistatusmention'], key:
   desc: 'Group ko apne status me mention karna mana',
   what: 'Jo member is group ko apne status me mention kare uska message delete + action' });
 
-actionFeature({ pattern: 'antigcstatus', alias: ['antigcsts', 'antigroupstatus', 'antiswgc'], key: 'antiGcStatus', title: 'Anti-GC-Status', emoji: '🚫',
-  desc: 'Group ke icon par status lagana mana',
-  what: 'Non-admin member group icon par status lagaye to delete + warning / kick; group admins allowed hain' });
+// NOTE 2026-12-13: `.antigcstatus` command ab plugins/antigcstatus.js me hai
+// (owner YA group admin chala sakta hai; setting wahi groups[jid].antiGcStatus).
+// Yahan se registration hata di — warna command do jagah define hoti.
 
 // ═════════════ Antilink ═════════════
 cmd({

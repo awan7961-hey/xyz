@@ -258,6 +258,23 @@ function extractTargets(rawText, defaultChatId) {
     };
 }
 
+// Naya tareeqa: "text, 1,2" — aakhri comma ke baad numbers/range/all hi targets.
+// Sirf numbers hon (media reply) to text khali. Warna purana tareeqa (target
+// pehle) ya current-group default — extractTargets waisa hi karta hai.
+function parseGcPost(cleanText, chatId) {
+    const text = (cleanText || '').trim();
+    const tail = text.match(/^([\s\S]*?),\s*([\d\s,\-]+|all)$/i);
+    if (tail) {
+        const specs = parseTargetsToken(tail[2].trim());
+        if (specs) return { targetSpecs: specs, remainingContent: tail[1].trim() };
+    }
+    if (/^[\d\s,\-]+$/.test(text) || /^all$/i.test(text)) {
+        const specs = parseTargetsToken(text);
+        if (specs) return { targetSpecs: specs, remainingContent: '' };
+    }
+    return extractTargets(text, chatId);
+}
+
 async function resolveTargetJids(sock, senderId, targetSpecs) {
     if (!targetSpecs?.length) return { jids: [], missingIndices: [], totalGroups: 0 };
     const needsGroups = targetSpecs.some(s => s.type === 'index' || s.type === 'all');
@@ -521,7 +538,13 @@ async function broadcastStatus(sock, chatId, message, targetJids, getPayload, la
 }
 
 // ── Main command ──────────────────────────────────────────────────────────────
-async function gcstatusCommand(sock, chatId, senderId, message) {
+// FIX 2026-12-13 (gcstatus flow): user ka tareeqa — PEHLE text, phir comma,
+// phir group numbers: `.gcstatus Eid Mubarak, 1,2`. Text jitna lamba ho, aakhri
+// comma ke baad wale numbers hi targets hain. Media reply me sirf number bhi
+// chalta hai. Purana tareeqa (target pehle) fallback ke tor par bhi chalta hai.
+// argsText = cmd.js ka ctx.text (command ke baad wala hissa); na ho to raw se
+// command ka lafz kaat kar lo (seedha call / test ke liye).
+async function gcstatusCommand(sock, chatId, senderId, message, argsText) {
     const raw = (
         message.message?.conversation ||
         message.message?.extendedTextMessage?.text ||
@@ -529,12 +552,13 @@ async function gcstatusCommand(sock, chatId, senderId, message) {
         message.message?.videoMessage?.caption ||
         ''
     ).trim();
-    const body = raw.replace(/^[^\s]+\s*/i, '').trim();
+    const body = (typeof argsText === 'string' ? argsText : raw.replace(/^[^\s]+\s*/i, '')).trim();
     const args = body.split(/\s+/).filter(Boolean);
     const first = (args[0] || '').toLowerCase();
     const quotedMsg = message.message?.extendedTextMessage?.contextInfo?.quotedMessage || null;
 
-    if (first === '-list' || first === '--list' || (first === 'list' && args.length === 1 && !quotedMsg)) {
+    // Khali args = groups ki list (name + number).
+    if ((!body && !quotedMsg) || first === '-list' || first === '--list' || (first === 'list' && args.length === 1 && !quotedMsg)) {
         await sock.sendMessage(chatId, { react: { text: '⏳', key: message.key } });
         try {
             const list = await fetchUserGroups(sock, senderId, true);
@@ -545,7 +569,7 @@ async function gcstatusCommand(sock, chatId, senderId, message) {
             await sock.sendMessage(chatId, { react: { text: '📋', key: message.key } });
             const text = `Your groups (${list.length}):\n\n` +
                 list.map(g => `${g.index}. ${g.name}`).join('\n') +
-                `\n\nUsage: gcstatus 1 <text>, gcstatus all <text>, or reply media.`;
+                `\n\nUsage: gcstatus <text>, <number> — masalan: gcstatus Eid Mubarak, 1,2\nYa media ko reply karke: gcstatus 1`;
             return sock.sendMessage(chatId, { text }, { quoted: message });
         } catch (err) {
             await sock.sendMessage(chatId, { react: { text: '❌', key: message.key } });
@@ -633,7 +657,7 @@ async function gcstatusCommand(sock, chatId, senderId, message) {
     }
 
     const { cleanText, color: flagColor, audience: flagAudience } = extractFlags(body);
-    const { targetSpecs, remainingContent } = extractTargets(cleanText, chatId);
+    const { targetSpecs, remainingContent } = parseGcPost(cleanText, chatId);
     const { jids: targetJids, missingIndices, totalGroups } = await resolveTargetJids(sock, senderId, targetSpecs);
 
     if (missingIndices.length && !targetJids.length) {
@@ -645,12 +669,12 @@ async function gcstatusCommand(sock, chatId, senderId, message) {
     if (!targetJids.length) {
         return sock.sendMessage(chatId, {
             text: `Group Status usage:\n\n` +
+                `gcstatus — list groups (khali command)\n` +
                 `gcstatus -list — list groups\n` +
-                `gcstatus 1 <msg> — post to group 1\n` +
-                `gcstatus 1,3,5 <msg> — multiple\n` +
-                `gcstatus 1-4 <msg> — range\n` +
-                `gcstatus all <msg> — all groups\n` +
-                `gcstatus <groupJid> <msg> — direct\n` +
+                `gcstatus <msg>, 1 — post to group 1\n` +
+                `gcstatus <msg>, 1,3,5 — multiple\n` +
+                `gcstatus <msg>, 1-4 — range\n` +
+                `gcstatus <msg>, all — all groups\n` +
                 `Reply to media: gcstatus 1,3 [caption]\n\n` +
                 `gcstatus -color <name|random|reset> [num]\n` +
                 `gcstatus -audience <close|all> [num]\n\n` +
@@ -660,7 +684,7 @@ async function gcstatusCommand(sock, chatId, senderId, message) {
 
     if (!quotedMsg) {
         if (!remainingContent) {
-            return sock.sendMessage(chatId, { text: 'Provide text or reply to media.\nUsage: gcstatus 1,2 Hello' }, { quoted: message });
+            return sock.sendMessage(chatId, { text: 'Provide text or reply to media.\nUsage: gcstatus Hello, 1,2' }, { quoted: message });
         }
         let statusText = remainingContent;
         let inlineColor = flagColor;
@@ -735,16 +759,17 @@ async function gcstatusCommand(sock, chatId, senderId, message) {
     }
 }
 
+// FIX 2026-12-13 (gcstatus flow): saare aliases HATA DIYE — sirf `.gcstatus` hai.
+// Permission: bot owner/DEV_NUMBER YA is group ka admin (pehle sirf owner tha).
 cmd({
     pattern: 'gcstatus',
-    alias: ['gstatus', 'setgcstatus', 'setstatus', 'groupstatus'],
     desc: 'Post text or media to group statuses',
     category: 'group',
     react: '📢',
     filename: __filename
 }, async (sock, mek, m, ctx) => {
-    if (!(ctx.isOwner || ctx.isCreator)) return ctx.reply('Owner only.');
-    return gcstatusCommand(sock, ctx.from, ctx.sender, mek);
+    if (!(ctx.isOwner || ctx.isAdmins)) return ctx.reply('❌ Owner ya group admin only — yeh command sirf bot owner ya is group ke admin chala sakte hain.');
+    return gcstatusCommand(sock, ctx.from, ctx.sender, mek, ctx.text);
 });
 
-module.exports = { gcstatusCommand, fetchUserGroups, postGroupStatus, broadcastStatus };
+module.exports = { gcstatusCommand, fetchUserGroups, postGroupStatus, broadcastStatus, parseGcPost, parseTargetsToken, extractTargets };

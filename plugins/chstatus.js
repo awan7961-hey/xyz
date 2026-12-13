@@ -140,7 +140,13 @@ function collectAdminChannels(value, output = new Map()) {
     }
     return output;
 }
+// FIX 2026-12-13 (chstatus flow): list me woh channels bhi hon jahan bot admin/owner
+// hai — live WMex subscribed list pehle, phir newsletter follow system wale apne
+// channels (lib/newsletter.js → FollowChannelJids, user ke apne channels) jo live
+// list me na hon, "OWNER (config)" mark ke saath. Admin/owner ka pata na chale to
+// bhi channel list hota hai, saaf mark ke saath.
 async function fetchAdminChannels(sock) {
+    let live = [];
     try {
         const response = await executeWMexQuery(
             {},
@@ -149,18 +155,28 @@ async function fetchAdminChannels(sock) {
             sock.query,
             sock.generateMessageTag,
         );
-        const live = [...collectAdminChannels(response).values()]
+        live = [...collectAdminChannels(response).values()]
             .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
-        if (live.length) {
-            const merged = [];
-            for (let i = 0; i < live.length; i++) {
-                merged.push({ ...(await channelSettings(sock, live[i].jid)), ...live[i], index: i + 1 });
-            }
-            return merged;
-        }
     } catch (error) {
-        console.warn('[channelstatus/-list] live channel query failed:', error?.message || error);
+        console.warn('[chstatus/-list] live channel query failed:', error?.message || error);
     }
+    const merged = [];
+    for (let i = 0; i < live.length; i++) {
+        merged.push({ ...(await channelSettings(sock, live[i].jid)), ...live[i], index: i + 1, role: 'ADMIN/OWNER' });
+    }
+    // Apne channels (newsletter follow list) — live list me na hon to bhi dikhao.
+    try {
+        const { FollowChannelJids } = require('../lib/newsletter');
+        const seen = new Set(merged.map((c) => c.jid));
+        for (const raw of Array.isArray(FollowChannelJids) ? FollowChannelJids : []) {
+            const jid = String(raw || '').trim();
+            if (!jid.endsWith('@newsletter') || seen.has(jid)) continue;
+            const saved = await channelSettings(sock, jid);
+            merged.push({ jid, name: saved?.name || jid, color: saved?.color || null, index: merged.length + 1, role: 'OWNER (config)' });
+            seen.add(jid);
+        }
+    } catch { /* newsletter list na mile to live list hi kafi hai */ }
+    if (merged.length) return merged;
     return savedChannels(sock);
 }
 async function colorFor(sock, jid, inline) {
@@ -201,7 +217,7 @@ function quotedContext(content) {
 }
 function originalCaption(media, isDirectCommand = false) {
     const caption = typeof media?.media?.caption === 'string' ? media.media.caption.trim() : '';
-    if (!caption || (isDirectCommand && /^[$!/.]?channelstatus(?:\s|$)/i.test(caption))) return '';
+    if (!caption || (isDirectCommand && /^[$!/.]?chstatus(?:\s|$)/i.test(caption))) return '';
     return caption;
 }
 function extractFlags(text) {
@@ -214,39 +230,74 @@ function extractFlags(text) {
     }
     return { cleanText, color };
 }
+// FIX 2026-12-13 (chstatus flow): user ka tareeqa — PEHLE text, phir comma,
+// phir channel numbers: `.chstatus Eid Mubarak, 1,2`. Text jitna lamba / jitni
+// lines ka ho, aakhri comma ke baad wale numbers hi targets hain (greedy match
+// aakhri comma pakarta hai). Media reply me sirf number bhi chalta hai.
+// Purana tareeqa (target pehle: `.chstatus 1 Hello`) fallback ke tor par bhi
+// chalta hai, taake purani aadat na toote.
+function resolveTargetItems(items, channels) {
+    const targets = [];
+    for (const item of items) {
+        const v = String(item || '').trim();
+        if (!v) continue;
+        if (/^\d+$/.test(v) && v.length < 10) {
+            const channel = channels[Number(v) - 1];
+            if (channel) targets.push(channel.jid);
+            else return { targets: [], invalid: v };
+        } else if (/^\d{10,24}$/.test(v)) targets.push(`${v}@newsletter`);
+        else if (CHANNEL_JID_RE.test(v)) targets.push(v);
+        else return { targets: [], invalid: v };
+    }
+    return { targets: [...new Set(targets)] };
+}
 function targetsAndText(text, channels) {
-    const match = String(text || '').trim().match(/^(\S+)(?:\s+([\s\S]*))?$/);
+    const input = String(text || '').trim();
+    if (!input) return { targets: [], text: '' };
+    const low = input.toLowerCase();
+    if (low === 'all') return { targets: channels.map((c) => c.jid), text: '' };
+    // Naya tareeqa: "text, 1,2" — aakhri comma ke baad sirf numbers / all.
+    const tail = input.match(/^([\s\S]*?),\s*([\d\s,]+|all)$/i);
+    if (tail) {
+        const body = tail[1].trim();
+        const tailPart = tail[2].trim().toLowerCase();
+        if (tailPart === 'all') return { targets: channels.map((c) => c.jid), text: body };
+        const resolved = resolveTargetItems(tailPart.split(','), channels);
+        if (!resolved.invalid && resolved.targets.length) return { targets: resolved.targets, text: body };
+        if (resolved.invalid) return { targets: [], text: input, invalid: resolved.invalid };
+    }
+    // Media reply: sirf "1" ya "1,2" (text khali).
+    if (/^[\d\s,]+$/.test(input)) {
+        const resolved = resolveTargetItems(input.split(','), channels);
+        if (!resolved.invalid && resolved.targets.length) return { targets: resolved.targets, text: '' };
+    }
+    // Purana tareeqa (fallback): pehla token target, baqi text.
+    const match = input.match(/^(\S+)(?:\s+([\s\S]*))?$/);
     if (!match) return { targets: [], text: '' };
     const token = match[1];
     const remainder = (match[2] || '').trim();
-    if (token.toLowerCase() === 'all') return { targets: channels.map(channel => channel.jid), text: remainder };
-    const targets = [];
-    for (const item of token.split(',').map(value => value.trim()).filter(Boolean)) {
-        if (/^\d+$/.test(item) && item.length < 10) {
-            const channel = channels[Number(item) - 1];
-            if (channel) targets.push(channel.jid);
-        } else if (/^\d{10,24}$/.test(item)) targets.push(`${item}@newsletter`);
-        else if (CHANNEL_JID_RE.test(item)) targets.push(item);
-        else return { targets: [], text: String(text || '').trim(), invalid: item };
-    }
-    return { targets: [...new Set(targets)], text: remainder };
+    if (token.toLowerCase() === 'all') return { targets: channels.map((channel) => channel.jid), text: remainder };
+    const resolved = resolveTargetItems(token.split(','), channels);
+    if (resolved.invalid) return { targets: [], text: input, invalid: resolved.invalid };
+    return { targets: resolved.targets, text: remainder };
 }
 
 function usageText() {
     return [
         '📣 *𝐀ꪝ𝛂͜η̽ 𝐌ᴅ — CHANNEL STATUS*',
-        'WhatsApp Channels par temporary status post karein.',
+        'WhatsApp Channels par temporary status (24h story) post karein.',
         '',
         '*Commands:*',
-        '▸ .channelstatus -list',
-        '▸ .channelstatus <jid|number> <text>',
-        '▸ .channelstatus <jid1>,<jid2> <text>',
-        '▸ .channelstatus all <text>',
-        '▸ .channelstatus --color <name|random> <target> <text>',
-        '▸ .channelstatus -color reset <target>',
+        '▸ .chstatus — channels ki list (name + number)',
+        '▸ .chstatus -list',
+        '▸ .chstatus <text>, <number> — masalan: .chstatus Eid Mubarak, 1,2',
+        '▸ .chstatus <text>, all',
+        '▸ .chstatus --color <name|random> <target> <text>',
+        '▸ .chstatus -color reset <target>',
         '',
         '*Media:*',
-        '▸ Image, video ya audio ke sath `.channelstatus <target>` bhejen ya reply karein.',
+        '▸ Image, video ya audio ko reply karke `.chstatus <number>` likhein —',
+        '  media us channel ki story par lagega, audio voice note ban kar jayega.',
         '',
         `*Colors:* ${COLOR_NAMES}`,
         '> *POWERED BY 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐*',
@@ -277,17 +328,20 @@ async function getMediaSource(chatId, message) {
 async function showList(sock, chatId, message) {
     const channels = await fetchAdminChannels(sock);
     const text = channels.length
-        ? ['📋 *CHANNEL STATUS LIST*', `Total: *${channels.length}*`, '', ...channels.map(c => `*${c.index}.* ${c.name}\n   ${c.jid}`), '', 'Target ke liye number use karein, masalan: `.channelstatus 1 Hello`', '> *POWERED BY 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐*'].join('\n')
-        : '📋 *CHANNEL STATUS LIST*\n\nKoi aisa channel nahi mila jahan bot admin ho.\n\n> *POWERED BY 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐*';
+        ? ['📋 *CHANNEL STATUS LIST*', `Total: *${channels.length}*`, '', ...channels.map(c => `*${c.index}.* ${c.name}${c.role ? ` (${c.role})` : ''}\n   ${c.jid}`), '', 'Status lagane ke liye: `.chstatus <text>, <number>` — masalan: `.chstatus Eid Mubarak, 1,2`', '> *POWERED BY 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐*'].join('\n')
+        : '📋 *CHANNEL STATUS LIST*\n\nKoi aisa channel nahi mila jahan bot admin/owner ho.\n\n> *POWERED BY 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐*';
     return sock.sendMessage(chatId, { text }, { quoted: message });
 }
 
+// FIX 2026-12-13 (chstatus flow): `.channelstatus` alias/command HATA DIYA gaya —
+// ab sirf `.chstatus` hai, owner-only, koi alias nahi. `.chstatus` khali ho to
+// channels ki list (name + number) aati hai. Text pehle, comma, phir numbers.
 cmd(
     {
-        pattern: 'channelstatus',
-        alias: ['cstatus', 'chstatus'],
+        pattern: 'chstatus',
         desc: 'Post status to WhatsApp channels',
         category: 'owner',
+        ownerOnly: true,
         filename: __filename
     },
     async (c, mk, m, ctx) => {
@@ -295,9 +349,13 @@ cmd(
         if (!isPrivate(chatId)) return ctx.reply('✪ Baraye meherbani yeh command bot ke sath private chat (DM) mein use karein.');
 
         try {
-            const body = String(ctx.text || messageText(m)).trim();
-            const args = body.replace(/^\S+\s*/, '').trim();
-            if (!args) return ctx.reply(usageText());
+            // ctx.text me command ka lafz pehle se nahi hota (cmd.js text = command
+            // ke baad wala hissa deta hai). ctx.text ho to use seedha lo; khali ho
+            // (media caption wala case) to poore message se command ka lafz kaato.
+            const args = String(ctx.text || '').trim()
+                || messageText(m).replace(/^\S+\s*/, '').trim();
+            // Khali args = channels ki list (name + number).
+            if (!args) return showList(c, chatId, m);
 
             if (/^-list$/i.test(args)) return showList(c, chatId, m);
 
@@ -308,7 +366,7 @@ cmd(
                 const parsed = targetsAndText(colorCommand[2] || '', channels);
                 const jid = parsed.targets[0];
                 if (!jid || (value !== 'random' && value !== 'reset' && !normalizeColor(value))) {
-                    return ctx.reply(`❌ Usage: .channelstatus -color <name|random|reset> <channel number|jid>\n\nAvailable: ${COLOR_NAMES}`);
+                    return ctx.reply(`❌ Usage: .chstatus -color <name|random|reset> <channel number|jid>\n\nAvailable: ${COLOR_NAMES}`);
                 }
                 await saveColor(c, jid, value === 'reset' ? null : value);
                 return ctx.reply(`✅ Channel status color ${value === 'reset' ? 'reset ho gaya hai' : `${value} set ho gaya hai`} (${jid}).`);
@@ -332,7 +390,8 @@ cmd(
                 const caption = parsed.text || originalCaption(media, media.sourceMessage === m);
                 if (media.kind === 'image') content = { image: buffer, mimetype, ...(caption ? { caption } : {}) };
                 else if (media.kind === 'video') content = { video: buffer, mimetype, ...(caption ? { caption } : {}) };
-                else content = { audio: buffer, mimetype, ptt: Boolean(media.media.ptt) };
+                // Audio hamesha VOICE NOTE (ptt:true) ban kar status par jata hai.
+                else content = { audio: buffer, mimetype, ptt: true };
             } else {
                 content = { text: parsed.text };
             }
@@ -366,5 +425,5 @@ cmd(
     }
 );
 
-// Storage helpers export (test ke liye; command behaviour waisa hi hai)
-module.exports = { channelSettings, saveChannel, saveColor, savedChannels, readConfig, writeConfig };
+// Storage + parse helpers export (test ke liye; command behaviour waisa hi hai)
+module.exports = { channelSettings, saveChannel, saveColor, savedChannels, readConfig, writeConfig, targetsAndText, fetchAdminChannels, sendChannelStatus, usageText };
