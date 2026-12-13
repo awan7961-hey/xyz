@@ -591,14 +591,25 @@ async function handleMessage(sock, msg) {
   }
 
   // ── Run ────────────────────────────────────────────────────────────────────
-  // react: '✨' likha ho to wohi emoji lagta hai aur rehta hai; warna ⏳ → ✅
+  // FIX 2026-12-13 — Default react pools (config.js → reactPools): HAR command par react,
+  // har pool me se ek RANDOM emoji. Sab fire-and-forget, parallel react lane se jate hain
+  // (lib/connection.js), kabhi await nahi hote — command ko bilkul nahi rokte.
+  // Plugin ka apna def.react ho to receive par wahi jeetta hai; success/error phir bhi pool se.
+  const pickReact = (pool, fallback) => {
+    const list = Array.isArray(pool) && pool.length ? pool : [fallback];
+    return list[Math.floor(Math.random() * list.length)];
+  };
+  const pools = cfg.reactPools || {};
+  const receiveEmoji = def.react || pickReact(pools.receive, cfg.reactOnReceive || '⏳');
+  const successEmoji = pickReact(pools.success, cfg.reactOnSuccess || '✅');
+  const errorEmoji = pickReact(pools.error, cfg.reactOnError || '❌');
   const ctx = await makeCtx(def, group);
   try {
-    // Await/processing react system KHATM (⏳/✅/❌/⚠️ nahi): command foran shuru hoti hai.
-    // Plugin ka apna emoji ho to wo side me parallel jata hai, command ko rokta nahi.
-    if (def.react) ctx.react(def.react).catch(() => {});
+    ctx.react(receiveEmoji).catch(() => {});
     await def.function(sock, msg, ctx.m, ctx);
+    ctx.react(successEmoji).catch(() => {});
   } catch (err) {
+    ctx.react(errorEmoji).catch(() => {});
     console.error(chalk.red(`[AWAN-MD] Error in ${prefix}${command}:`), err);
     await ctx.reply(`❌ *Error in ${prefix}${command}*\n${err.message}`).catch(() => {});
   }
