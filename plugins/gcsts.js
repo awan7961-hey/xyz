@@ -15,48 +15,81 @@ const GROUPS_CACHE_FILE = path.join(__dirname, '../data/gcstatus_list.json');
 const MEMORY_GROUP_CACHE = new Map();
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
-function loadConfig() {
-    try { return fs.existsSync(CONFIG_PATH) ? JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) : {}; }
-    catch { return {}; }
+// FIX 2026-12-13: pehle config + groups list local files me save hote the
+// (data/gcstatus.json, data/gcstatus_list.json) — Heroku restart/redeploy par ur jate the.
+// Ab dono is bot session ki Supabase settings me hain (settings table, 'gcstatus' /
+// 'gcstatusGroups' keys, baqi per-user settings jaisa hi pattern). Status ka CONTENT
+// kahin save nahi hota — WhatsApp use officially 24h rakhta hai.
+// Command ka behaviour bilkul waisa hi hai — sirf storage badla hai.
+// Purani local file ho to ek dafa Supabase me migrate ho jati hai, phir file ignore hoti hai.
+const { database } = require('../lib/supabase');
+
+async function gcScope(sock) {
+    const id = sock?.sessionId || '';
+    await database.load(id);
+    return database.scope(id);
 }
-function saveConfig(cfg) {
+async function migrateGcOnce(sock) {
     try {
-        const dir = path.dirname(CONFIG_PATH);
-        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
+        const scope = await gcScope(sock);
+        if (scope.peek('gcstatusMigrated')) return;
+        let imported = false;
+        try {
+            if (fs.existsSync(CONFIG_PATH)) {
+                const fileCfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) || {};
+                if (Object.keys(fileCfg).length) { scope.set('gcstatus', fileCfg); imported = true; }
+            }
+        } catch { }
+        try {
+            if (fs.existsSync(GROUPS_CACHE_FILE)) {
+                const fileGroups = JSON.parse(fs.readFileSync(GROUPS_CACHE_FILE, 'utf8')) || {};
+                if (Object.keys(fileGroups).length) { scope.set('gcstatusGroups', fileGroups); imported = true; }
+            }
+        } catch { }
+        scope.set('gcstatusMigrated', true);   // file na bhi ho to dobara koshish nahi
+        if (imported) console.log('[AWAN-MD] gcstatus config local file se Supabase me migrate ho gayi');
     } catch { }
 }
-function getGroupSettings(groupId) {
-    const raw = loadConfig()[groupId];
+async function loadConfig(sock) {
+    await migrateGcOnce(sock);
+    const scope = await gcScope(sock);
+    const saved = scope.peek('gcstatus');
+    return saved && typeof saved === 'object' ? saved : {};
+}
+async function saveConfig(sock, cfg) {
+    const scope = await gcScope(sock);
+    scope.set('gcstatus', cfg);
+}
+async function getGroupSettings(sock, groupId) {
+    const raw = (await loadConfig(sock))[groupId];
     if (raw === undefined || raw === null) return { color: null, audience: 'all' };
     if (typeof raw === 'string') return { color: raw, audience: 'all' };
     return { color: raw.color ?? null, audience: raw.audience ?? 'all' };
 }
-function setGroupColor(groupId, value) {
-    const cfg = loadConfig();
-    cfg[groupId] = { ...getGroupSettings(groupId), color: value };
-    saveConfig(cfg);
+async function setGroupColor(sock, groupId, value) {
+    const cfg = await loadConfig(sock);
+    cfg[groupId] = { ...(await getGroupSettings(sock, groupId)), color: value };
+    await saveConfig(sock, cfg);
 }
-function resetGroupColor(groupId) {
-    const cfg = loadConfig();
-    cfg[groupId] = { ...getGroupSettings(groupId), color: null };
-    saveConfig(cfg);
+async function resetGroupColor(sock, groupId) {
+    const cfg = await loadConfig(sock);
+    cfg[groupId] = { ...(await getGroupSettings(sock, groupId)), color: null };
+    await saveConfig(sock, cfg);
 }
-function setGroupAudience(groupId, value) {
-    const cfg = loadConfig();
-    cfg[groupId] = { ...getGroupSettings(groupId), audience: value };
-    saveConfig(cfg);
+async function setGroupAudience(sock, groupId, value) {
+    const cfg = await loadConfig(sock);
+    cfg[groupId] = { ...(await getGroupSettings(sock, groupId)), audience: value };
+    await saveConfig(sock, cfg);
 }
-function loadGroupsDiskCache() {
-    try { return fs.existsSync(GROUPS_CACHE_FILE) ? JSON.parse(fs.readFileSync(GROUPS_CACHE_FILE, 'utf8')) : {}; }
-    catch { return {}; }
+async function loadGroupsCache(sock) {
+    await migrateGcOnce(sock);
+    const scope = await gcScope(sock);
+    const saved = scope.peek('gcstatusGroups');
+    return saved && typeof saved === 'object' ? saved : {};
 }
-function saveGroupsDiskCache(data) {
-    try {
-        const dir = path.dirname(GROUPS_CACHE_FILE);
-        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(GROUPS_CACHE_FILE, JSON.stringify(data, null, 2));
-    } catch { }
+async function saveGroupsCache(sock, data) {
+    const scope = await gcScope(sock);
+    scope.set('gcstatusGroups', data);
 }
 
 // ── Colors ────────────────────────────────────────────────────────────────────
@@ -78,9 +111,9 @@ function resolveColor(name) {
     if (/^[0-9a-f]{6}$/.test(hex)) return `#${hex}`;
     return null;
 }
-function pickColor(groupId, inlineColor) {
+async function pickColor(sock, groupId, inlineColor) {
     if (inlineColor) return inlineColor;
-    const saved = getGroupSettings(groupId).color;
+    const saved = (await getGroupSettings(sock, groupId)).color;
     if (saved === 'random' || !saved) {
         return `#${Math.floor(Math.random() * 0xFFFFFF).toString(16).padStart(6, '0')}`;
     }
@@ -108,10 +141,10 @@ async function fetchUserGroups(sock, senderId, forceRefresh = false) {
     if (!forceRefresh) {
         const cached = MEMORY_GROUP_CACHE.get(senderKey);
         if (cached && (Date.now() - cached.ts) < CACHE_TTL_MS) return cached.list;
-        const diskCache = loadGroupsDiskCache();
-        if (diskCache[senderKey]?.length) {
-            MEMORY_GROUP_CACHE.set(senderKey, { list: diskCache[senderKey], ts: Date.now() });
-            return diskCache[senderKey];
+        const supaCache = await loadGroupsCache(sock);
+        if (supaCache[senderKey]?.length) {
+            MEMORY_GROUP_CACHE.set(senderKey, { list: supaCache[senderKey], ts: Date.now() });
+            return supaCache[senderKey];
         }
     }
     let rawMap = {};
@@ -148,9 +181,9 @@ async function fetchUserGroups(sock, senderId, forceRefresh = false) {
     const list = userGroups.map((g, i) => ({ index: i + 1, jid: g.id, name: g.subject || g.id.replace(/@g\.us$/, '') }));
     if (list.length) {
         MEMORY_GROUP_CACHE.set(senderKey, { list, ts: Date.now() });
-        const disk = loadGroupsDiskCache();
-        disk[senderKey] = list;
-        saveGroupsDiskCache(disk);
+        const supa = await loadGroupsCache(sock);
+        supa[senderKey] = list;
+        await saveGroupsCache(sock, supa);
     }
     return list;
 }
@@ -455,7 +488,7 @@ async function broadcastStatus(sock, chatId, message, targetJids, getPayload, la
     await sock.sendMessage(chatId, { react: { text: '⏳', key: message.key } });
     const results = [];
     for (const jid of targetJids) {
-        const audience = audienceOverride || getGroupSettings(jid).audience;
+        const audience = audienceOverride || (await getGroupSettings(sock, jid)).audience;
         let name = jid.replace(/@g\.us$/, '');
         try { name = await getGroupName(sock, jid); } catch { }
         try {
@@ -540,24 +573,24 @@ async function gcstatusCommand(sock, chatId, senderId, message) {
             const name = target ? await getGroupName(sock, target) : 'Current Group';
 
             if (!val) {
-                const saved = target ? getGroupSettings(target).color : null;
+                const saved = target ? (await getGroupSettings(sock, target)).color : null;
                 const cur = saved === 'random' ? 'random' : (saved || 'purple');
                 return sock.sendMessage(chatId, {
                     text: `GC status color for ${name}: ${cur}\nAvailable colors: ${COLOR_NAMES}`
                 }, { quoted: message });
             }
             if (val === 'reset') {
-                resetGroupColor(target);
+                await resetGroupColor(sock, target);
                 return sock.sendMessage(chatId, { text: `Color reset to default purple for ${name}.` }, { quoted: message });
             }
             if (val === 'random') {
-                setGroupColor(target, 'random');
+                await setGroupColor(sock, target, 'random');
                 return sock.sendMessage(chatId, { text: `Color set to random for ${name}.` }, { quoted: message });
             }
             if (!resolveColor(val)) {
                 return sock.sendMessage(chatId, { text: `Unknown color "${val}". Available: ${COLOR_NAMES}` }, { quoted: message });
             }
-            setGroupColor(target, val);
+            await setGroupColor(sock, target, val);
             return sock.sendMessage(chatId, { text: `Color set to ${val} for ${name}.` }, { quoted: message });
         }
     }
@@ -582,17 +615,17 @@ async function gcstatusCommand(sock, chatId, senderId, message) {
             const name = target ? await getGroupName(sock, target) : 'Current Group';
 
             if (!val) {
-                const cur = target ? getGroupSettings(target).audience : 'all';
+                const cur = target ? (await getGroupSettings(sock, target)).audience : 'all';
                 return sock.sendMessage(chatId, {
                     text: `GC status audience for ${name}: ${cur === 'close' ? 'Close Friends' : 'Everyone'}`
                 }, { quoted: message });
             }
             if (val === 'close' || val === 'closefriends') {
-                setGroupAudience(target, 'close');
+                await setGroupAudience(sock, target, 'close');
                 return sock.sendMessage(chatId, { text: `Audience set to Close Friends for ${name}.` }, { quoted: message });
             }
             if (val === 'all' || val === 'reset' || val === 'everyone') {
-                setGroupAudience(target, 'all');
+                await setGroupAudience(sock, target, 'all');
                 return sock.sendMessage(chatId, { text: `Audience set to Everyone for ${name}.` }, { quoted: message });
             }
             return sock.sendMessage(chatId, { text: `Unknown audience "${val}". Use close or all.` }, { quoted: message });
@@ -639,7 +672,7 @@ async function gcstatusCommand(sock, chatId, senderId, message) {
         }
         return broadcastStatus(
             sock, chatId, message, targetJids,
-            jid => ({ text: statusText, backgroundColor: pickColor(jid, inlineColor) }),
+            async jid => ({ text: statusText, backgroundColor: await pickColor(sock, jid, inlineColor) }),
             'Text', flagAudience
         );
     }
@@ -656,9 +689,9 @@ async function gcstatusCommand(sock, chatId, senderId, message) {
             const inlineColor = flagColor || resolveColor(remainingContent);
             return broadcastStatus(
                 sock, chatId, message, targetJids,
-                jid => ({
+                async jid => ({
                     text: quotedText,
-                    backgroundColor: pickColor(jid, inlineColor),
+                    backgroundColor: await pickColor(sock, jid, inlineColor),
                     channelReshareInfo: channelReshare,
                 }),
                 label, flagAudience
