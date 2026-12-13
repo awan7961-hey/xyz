@@ -112,15 +112,10 @@ cmd({
     const startTime = Date.now();
     const botName = String(config?.botName || 'AWAN-MD').trim();
 
-    const stamp = targetMsg?.messageTimestamp;
-    const seconds = typeof stamp?.toNumber === 'function' ? stamp.toNumber() : Number(stamp);
-    let ms = Number.isFinite(seconds) && seconds > 0
-      ? Math.max(0, Date.now() - seconds * 1000)
-      : Math.max(1, Date.now() - startTime);
-
-    if (ms === 0) {
-      ms = Math.max(1, Date.now() - startTime);
-    }
+    // FIX 2026-12-13: pehle ms message ki UMAR naap raha tha (Date.now() - messageTimestamp),
+    // is liye delivery me der ho to reply foran bhi aaye to "Slow" likhta tha. Ab ms sirf
+    // handler ki raftaar naapta hai (command milne se jawab banne tak).
+    const ms = Math.max(1, Date.now() - startTime);
 
     const excellent = config?.pingTiers?.excellent ?? 500;
     const good = config?.pingTiers?.good ?? 1500;
