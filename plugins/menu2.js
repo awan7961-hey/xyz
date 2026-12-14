@@ -46,7 +46,14 @@ function formatRuntimeShort() {
   return Math.floor(uptimeSec / 60) + 'm ' + (uptimeSec % 60) + 's';
 }
 
-function getAssetImageBuffer() {
+function getAssetImageBuffer(customB64) {
+  // User ki apni bot image ho to wahi pehle
+  try {
+    if (customB64 && typeof customB64 === 'string') {
+      const buf = Buffer.from(customB64, 'base64');
+      if (buf && buf.length > 1000) return buf;
+    }
+  } catch { /* default lo */ }
   if (fs.existsSync(DEFAULT_ASSET_FILE)) {
     return fs.readFileSync(DEFAULT_ASSET_FILE);
   }
@@ -175,7 +182,7 @@ cmd({
       : '';
   const meNum = meJid.split('@')[0] || '';
 
-  const bannerBuf = getAssetImageBuffer();
+  const bannerBuf = getAssetImageBuffer(cfg.botImage);
   let banner16x9 = bannerBuf;
   let thumbBuf = Buffer.alloc(0);
 
