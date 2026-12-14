@@ -176,7 +176,7 @@ cmd({
     ].join('\n');
   }).filter(Boolean);
 
-  const foot = config.footer || `> Powered by ${config.botName || 'Bot'}`;
+  const foot = config.footer || '';
   const fullMenu = `${head}\n${blocks.join('\n')}\n${foot}`;
 
   // User ki apni bot image ho to wahi, warna default bot.png
