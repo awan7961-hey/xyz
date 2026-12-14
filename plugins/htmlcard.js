@@ -9,14 +9,14 @@ cmd({
     react: '🎨',
     filename: __filename,
 }, async (conn, mek, m, ctx) => {
-    const { reply, from, q, botName } = ctx; // Using your bot's framework context
+    const { reply, from, q, botName, config } = ctx; // Using your bot's framework context
 
     // Default HTML if no text is provided, branded for AWAN-MD
     const htmlContent = q || `
     <html>
         <body style="background-color: #111; color: white; font-family: sans-serif; text-align: center; padding: 20px;">
             <h1 style="color: #00ffcc;">AWAN MD</h1>
-            <p style="font-size: 18px;">Powered by <b>Zahid TechX</b></p>
+            ${config?.footer ? `<p style="font-size: 18px;">${config.footer}</p>` : ''}
             <hr style="border-color: #333;">
             <p>This is a rich HTML card sent directly from your bot.</p>
             <button style="background: #00ffcc; color: #000; padding: 10px 20px; border: none; border-radius: 5px; font-weight: bold;">Click Me</button>
