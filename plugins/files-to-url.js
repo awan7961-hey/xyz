@@ -7,7 +7,6 @@ const { cmd } = require('../cmd');
 
 const MAX_SIZE_BYTES = 100 * 1024 * 1024;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const FOOTER_TEXT = 'Powered by AWAN-MD';
 
 const http = axios.create({
   timeout: 45000,
@@ -226,7 +225,7 @@ cmd({
 }, async (conn, mek, m, ctx) => {
   try {
     const uploaded = await uploadQuotedMedia(mek, m);
-    await ctx.reply(`*Media Link Ready*\n\n• *Host:* ${uploaded.host}\n• *Type:* ${uploaded.mediaInfo.kind}\n• *Size:* ${(uploaded.sizeBytes / 1024).toFixed(1)} KB\n• *URL:* ${uploaded.url}\n\n${FOOTER_TEXT}`);
+    await ctx.reply(`*Media Link Ready*\n\n• *Host:* ${uploaded.host}\n• *Type:* ${uploaded.mediaInfo.kind}\n• *Size:* ${(uploaded.sizeBytes / 1024).toFixed(1)} KB\n• *URL:* ${uploaded.url}${ctx.config?.footer ? `\n\n${ctx.config.footer}` : ''}`);
   } catch (err) {
     console.error('[URL UPLOAD ERROR]', err.message);
     await ctx.reply(`Link nahi ban saka: ${String(err.message || err).slice(0, 350)}`);
