@@ -6,7 +6,11 @@
 //                         Video FFmpeg se (H.264), audio ffmpeg se alag
 //                         nikli hui .ogg (Opus) se — dono ek saath chalti
 //                         hain. startVideoOnFirst:true video start karta hai.
-//   • Workflow: kisi audio/video par reply karke .vcall <number> likho.
+//   • .vping: kisi bhi chat me — sirf call/audio/video active dikhati hai,
+//     koi folder/path nahi.
+//   • .vcall: dost ki private chat me sirf `.vcall` (number NAHI — usi
+//     bande ko call, number kahin nazar nahi aata). Inbox (self DM) me
+//     `.vcall <number>` lazmi. Group me nahi chalti.
 //     Video par reply = video call, audio/voice note par reply = audio call.
 
 console.log('[vcall] file load start');
@@ -280,6 +284,9 @@ async function saveQuotedMedia(m, mek) {
 }
 
 // ---------------- .vping (test) ----------------
+// Kisi bhi chat me chalti hai (owner only). Sirf ye dikhati hai — koi
+// folder/path/package ka naam NAHI: call active hai ya nahi, audio active
+// hai ya nahi, video active hai ya nahi.
 cmd({
   pattern: 'vping',
   desc: 'vcall plugin test',
@@ -288,14 +295,26 @@ cmd({
   filename: __filename
 }, async (conn, mek, m, ctx) => {
   console.log('[vcall] VPING FIRED');
-  await ctx.reply('✅ vcall plugin load hai.\n• audio engine: baileys-lite/voip' + (fs.existsSync(path.join(__dirname, '../node_modules/baileys-lite/package.json')) ? ' (installed)' : ' (NOT INSTALLED!)') + '\n• video engine: lib/voip' + (fs.existsSync(path.join(__dirname, '../lib/voip/index.js')) ? ' (maujood)' : ' (NAHI MILI!)') + '\n• last used: ' + (voipSource || 'koi call nahi hui abhi'));
+  const audioOk = fs.existsSync(path.join(__dirname, '../node_modules/baileys-lite/package.json'));
+  const videoOk = fs.existsSync(path.join(__dirname, '../lib/voip/index.js'));
+  let running = 0;
+  for (const arr of activeCalls.values()) running += arr.length;
+  await ctx.reply(
+    '✅ vcall active hai.\n' +
+    `📞 Call: ${running ? running + ' call chal rahi hai' : 'koi call nahi chal rahi'}\n` +
+    `🎵 Audio: ${audioOk ? '✅ Active' : '❌ Band'}\n` +
+    `🎥 Video: ${videoOk ? '✅ Active' : '❌ Band'}`
+  );
 });
 
 // ---------------- .vcall ----------------
-// video par reply:  .vcall 923001234567
-// audio par reply:  .vcall 923001234567 audio      (video par reply + "audio" = sirf awaaz)
-// kai log:          .vcall 923001111111 923002222222 03003333333
-// ek baar chalao:   .vcall 923001234567 once       (sirf audio ke liye; video hamesha loop hoti hai)
+// Dost ki private chat me:  .vcall (number NAHI — usi bande ko call)
+//                           + media par reply
+// Inbox (self DM) me:      .vcall 923001234567 (number LAZMI)
+// Number ke sath bhi:      dost ki chat me .vcall 923001234567 bhi chal jata hai
+// Group me:                nahi chalti
+// audio par reply:  .vcall audio      (video par reply + "audio" = sirf awaaz)
+// ek baar chalao:   .vcall once       (sirf audio ke liye; video hamesha loop hoti hai)
 cmd({
   pattern: 'vcall',
   alias: ['videocall'],
@@ -310,13 +329,26 @@ cmd({
   const chat = m.chat;
   try {
     if (!isOwner) return reply('❌ Sirf owner use kar sakta hai.');
+    if (ctx.isGroup) return reply('❌ Group me nahi — kisi private chat me chalao.');
 
-    const { numbers, flags, skipped } = parseTargets(args, mentionedJid);
+    // Self DM (inbox) pehchano: chat = bot ka apna number/LID
+    const myDigits = [conn.user?.id, conn.user?.lid, ctx.botNumber].filter(Boolean).map((j) => String(j).replace(/\D/g, ''));
+    const chatDigits = String(chat || '').replace(/\D/g, '');
+    const isSelfDm = !!chatDigits && myDigits.includes(chatDigits);
+
+    let { numbers, flags, skipped } = parseTargets(args, mentionedJid);
+    // Number na likha ho: dost ki chat me usi bande ko call; inbox me number lazmi
+    let hideNumber = false;
     if (!numbers.length) {
-      return reply(
-        '❌ Use:\n• Video/audio par reply karke:\n  .vcall 923001234567\n• Kai log:\n  .vcall 923001111111 923002222222\n• Sirf awaaz:  .vcall 923001234567 audio\n• Audio sirf ek baar:  .vcall 923001234567 once\n• Band:  .vcallend  (ya .vcallend 923001234567)'
-      );
+      if (isSelfDm) {
+        return reply(
+          '❌ Inbox me number likhna lazmi hai:\n• Video/audio par reply karke:\n  .vcall 923001234567\n• Kai log:\n  .vcall 923001111111 923002222222\n• Sirf awaaz:  .vcall 923001234567 audio\n• Audio sirf ek baar:  .vcall 923001234567 once\n• Band:  .vcallend  (ya .vcallend 923001234567)'
+        );
+      }
+      numbers = [chatDigits];
+      hideNumber = true;
     }
+    const showNum = (n) => (hideNumber ? '' : ` ${n}`);
     if ((activeCalls.get(chat) || []).length) return reply('⚠️ Is chat mein call chal rahi hai. Pehle .vcallend likhein.');
 
     const extra = numbers.length > MAX_PARALLEL ? numbers.splice(MAX_PARALLEL) : [];
@@ -371,9 +403,12 @@ cmd({
     const multi = numbers.length > 1;
 
     const kindLabel = isAudioCall ? 'audio' : (flags.audio ? 'audio (video ki awaaz)' : 'video ' + videoCfg.width + 'x' + videoCfg.height);
-    let head = `📞 ${numbers.length} ko call ho rahi hai (${kindLabel}${isAudioCall ? (loopAudio ? ', bar bar' : ', ek baar') : ', bar bar'}):\n${numbers.join(', ')}`;
-    if (extra.length) head += `\n⚠️ Sirf ${MAX_PARALLEL} tak ek saath. Ye chhor diye: ${extra.join(', ')}`;
-    if (skipped.length) head += `\n⚠️ Ye number galat/na-qabil-e-istemal the: ${skipped.join(', ')}`;
+    // Dost ki chat me number kahin nazar NA aaye — sirf "call ki ja rahi hai" waghera
+    let head = hideNumber
+      ? `📞 Call ki ja rahi hai (${kindLabel}${isAudioCall ? (loopAudio ? ', bar bar' : ', ek baar') : ', bar bar'})`
+      : `📞 ${numbers.length} ko call ho rahi hai (${kindLabel}${isAudioCall ? (loopAudio ? ', bar bar' : ', ek baar') : ', bar bar'}):\n${numbers.join(', ')}`;
+    if (!hideNumber && extra.length) head += `\n⚠️ Sirf ${MAX_PARALLEL} tak ek saath. Ye chhor diye: ${extra.join(', ')}`;
+    if (!hideNumber && skipped.length) head += `\n⚠️ Ye number galat/na-qabil-e-istemal the: ${skipped.join(', ')}`;
     await reply(head);
 
     // Engine select: audio source -> baileys-lite, video source -> lib/voip
@@ -391,29 +426,29 @@ cmd({
         list.push(entry);
         if (loopAudio) enableAudioLoop(voip, call);
 
-        if (!multi) call.on('ringing', () => reply(`🔔 ${number}: ringing...`));
+        if (!multi) call.on('ringing', () => reply(hideNumber ? '🔔 Ringing...' : `🔔${showNum(number)}: ringing...`));
         call.on('connected', () => {
           if (loopAudio) enableAudioLoop(voip, call);
           if (useVideoEngine && !flags.audio) console.log('[vcall] video call connected, startVideoOnFirst=true — ffmpeg video process ab start hona chahiye');
-          reply(`✅ ${number}: connect ho gayi, play ho raha hai.`);
+          reply(hideNumber ? '✅ Connect ho gayi, play ho raha hai.' : `✅${showNum(number)}: connect ho gayi, play ho raha hai.`);
         });
         call.on('ended', (reason) => {
           const arr = activeCalls.get(chat) || [];
           const k = arr.indexOf(entry);
           if (k >= 0) arr.splice(k, 1);
           if (!arr.length) activeCalls.delete(chat);
-          reply(reason === 'declined' ? `❌ ${number} ne call decline ki.` : `📴 ${number}: call khatam (${reason}).`);
+          reply(reason === 'declined' ? (hideNumber ? '❌ Call decline ho gayi.' : `❌${showNum(number)} ne call decline ki.`) : (hideNumber ? `📴 Call khatam (${reason}).` : `📴${showNum(number)}: call khatam (${reason}).`));
           finishOne();
         });
         call.on('error', (err) => {
           const msg = err?.message || String(err);
           console.log('[vcall] call error:', number, msg);
           if (/Safety timeout/i.test(msg)) return; // lambi call par aane wala andruni alarm, ignore
-          reply(`⚠️ ${number}: ${msg}`);
+          reply(hideNumber ? `⚠️ ${msg}` : `⚠️${showNum(number)}: ${msg}`);
         });
       } catch (e) {
         console.error('[vcall] call fail:', number, e);
-        reply(`❌ ${number}: call fail: ${e?.message || e}`);
+        reply(hideNumber ? `❌ Call fail: ${e?.message || e}` : `❌${showNum(number)}: call fail: ${e?.message || e}`);
         finishOne();
       }
     }
@@ -444,7 +479,7 @@ cmd({
   if (!targets.length) return ctx.reply('ℹ️ Ye number is chat ki active calls mein nahi hai.');
   const res = await Promise.allSettled(targets.map((e) => e.call.hangup()));
   const bad = res.filter((r) => r.status === 'rejected').length;
-  ctx.reply(`📴 ${targets.length - bad} call band ki ja rahi hain.` + (bad ? ` (${bad} fail)` : ''));
+  ctx.reply(want ? `📴 ${targets.length - bad} call band ki ja rahi hain.` + (bad ? ` (${bad} fail)` : '') : '📴 Call band ki ja rahi hai.' + (bad ? ` (${bad} fail)` : ''));
 });
 
 console.log('[vcall] file load done (vping, vcall, vcallend)');
