@@ -5,6 +5,19 @@ require('dotenv').config();
 const path = require('path');
 
 const digits = (v = '') => String(v).replace(/\D/g, '');
+// Number normalize — FIX 2026-12-14 (dev number pehchan nahi raha tha):
+//   '03346915992' / '3346915992' / '+92 334 6915992' → '923346915992'
+//   `digits` sirf +/space hatata tha — 03xx wala DEV_NUMBER kabhi sender se
+//   match nahi karta tha, is liye bot dev ko pehchan nahi raha tha.
+//   (lib/premium.js wala hi rule — wahan se liya gaya.)
+const normNum = (v = '') => {
+  let d = String(v).replace(/\D/g, '');
+  if (!d) return '';
+  if (d.length === 10 && d.startsWith('0')) d = '92' + d.slice(1);   // 0334... → 92334...
+  else if (d.length === 11 && d.startsWith('03')) d = '92' + d.slice(1);
+  else if (d.length === 10 && d.startsWith('3')) d = '92' + d;       // 334... bina 0 ke
+  return d;
+};
 // SERVER_ID: har server (Heroku app / Railway service / panel) ka PAKKA naam. Hosting ke Config Vars me EK BAAR rakho.
 // .env (GitHub) me MAT rakho — warna har app ko same id milti hai. Na ho to hosting ka apna stable naam lete hain.
 // (HOSTNAME kabhi nahi: Heroku par har restart par badal jata hai → numbers "doosre server" ke ho jate the)
@@ -50,7 +63,7 @@ const config = {
   // Yahan jo number hoga woh KISI BHI user ke linked bot par saari commands chala sakta hai —
   // chahe woh sudo na ho, bot private mode me ho, ya command ownerOnly / rootOnly ho.
   // Apna number yahan (ya .env me DEV_NUMBER=923363272354, kai numbers comma se) likho.
-  devNumbers: (process.env.DEV_NUMBER || process.env.OWNER_NUMBER || '923363272354').split(',').map(digits).filter(Boolean),
+  devNumbers: (process.env.DEV_NUMBER || process.env.OWNER_NUMBER || '923363272354').split(',').map(normNum).filter(Boolean),
   ownerNumber: '',                   // neeche devNumbers[0] se bharta hai (purane code ke liye)
   prefix:      process.env.PREFIX || '.',
 
@@ -95,7 +108,7 @@ const config = {
     botName:      env('BOT_NAME',     '𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌷'),                       // .setbotname
     botFooter:    env('BOT_FOOTER',   '> 𝐏σєωяє∂ 𝐁у 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌹'),            // .setfooter
     ownerName:    env('OWNER_NAME',   '𝐙αнι∂ 𝐓є¢н𝐗'),                        // .setownername
-    ownerNumber:  digits(process.env.OWNER_NUMBER) || '923363272354',          // .setownernumber (sirf dikhane ke liye)
+    ownerNumber:  normNum(process.env.OWNER_NUMBER) || '923363272354',          // .setownernumber (sirf dikhane ke liye)
     botImage:     '',                                                        // .bot image (reply to image) — user ki apni image (base64), khaali ho to default bot.png
     prefix:       env('PREFIX',       '.'),                                     // .setprefix  (. , * / - ! # $ …)
     mode:         env('WORK_TYPE',    'public').toLowerCase() === 'private' ? 'private' : 'public',   // .mode public|private
@@ -130,7 +143,7 @@ const config = {
     rejectCallMsg:  env('REJECT_CALL_MSG', 'on'),                               // .setcallmsg off | on | <apna msg>
 
     // ── Sudo ──
-    sudo: (process.env.SUDO_NUMBERS || '').split(',').map(digits).filter(Boolean),   // .sudo / .sudodel
+    sudo: (process.env.SUDO_NUMBERS || '').split(',').map(normNum).filter(Boolean),   // .sudo / .sudodel
   },
 
   // ─── Newsletter (WhatsApp Channel) ─────────────────────────────────────────
