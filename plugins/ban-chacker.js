@@ -31,7 +31,7 @@ cmd({
   desc:     'Check if a WhatsApp number is banned',
   category: 'tools',
   filename: __filename,
-}, async (conn, mek, m, { text, quotedText, reply, usage, command }) => {
+}, async (conn, mek, m, { text, quotedText, reply, usage, command, config: userCfg }) => {
   const rawInput = (text || quotedText || '').trim();
   const cleanNumber = rawInput.replace(/[^0-9]/g, '');
 
@@ -89,7 +89,7 @@ cmd({
     }
 
     details.push(`┣━━━━━━━━━━━━━━━━━━━`);
-    details.push(`┃ ⚡ *Powered by ${botTitle}*`);
+    if (userCfg?.footer) details.push(`┃ ${userCfg.footer}`);
     details.push(`╰━━━━━━━━━━━━━━━━━━━╯`);
 
     await reply(details.join('\n'));
