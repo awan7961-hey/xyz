@@ -301,9 +301,16 @@ cmd({
       const number = numbers[i];
       if (i > 0) await sleep(CALL_GAP_MS);
       try {
-        // autoDowngrade:false -> samne wala camera on/off kare (DP aaye), hamari video chalti rahegi
-        // video:true/forceVideo:true -> old (ZENYTH) plugin wala tareeqa, video call force
-        const call = await voip.call(number, media, videoCfg, { autoEndCall: !loopAudio, autoDowngrade: false, video: useVideoEngine && !flags.audio, forceVideo: useVideoEngine && !flags.audio });
+        // *** VIDEO KA ASAL FIX: startVideoOnFirst ***
+        // lib/voip video engine (ffmpeg) LOAD to ho jata hai (loadVideo), lekin
+        // START kabhi nahi hota — start sirf tab hota hai jab call connect hone
+        // par startVideoMidCall chale, aur wo sirf tab chalta hai jab ye option
+        // true ho. 'video:true/forceVideo:true' options ko ye engine parhta
+        // hi nahi (is liye pehle video kabhi start nahi hui — logs me ffmpeg
+        // process ki line hi nahi thi, phone par sirf loading aati thi).
+        // Audio alag se: video file ki audio WaAudioEngine alag se chalata
+        // hai (ffmpeg se video track, audio track alag) — yehi tareeqa hai.
+        const call = await voip.call(number, media, videoCfg, { autoEndCall: !loopAudio, autoDowngrade: false, startVideoOnFirst: useVideoEngine && !flags.audio });
         const entry = { call, number };
         list.push(entry);
         if (loopAudio) enableAudioLoop(voip, call);
@@ -311,6 +318,7 @@ cmd({
         if (!multi) call.on('ringing', () => reply(`🔔 ${number}: ringing...`));
         call.on('connected', () => {
           if (loopAudio) enableAudioLoop(voip, call);
+          if (useVideoEngine && !flags.audio) console.log('[vcall] video call connected, startVideoOnFirst=true — ffmpeg video process ab start hona chahiye');
           reply(`✅ ${number}: connect ho gayi, play ho raha hai.`);
         });
         call.on('ended', (reason) => {
