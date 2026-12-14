@@ -40,7 +40,7 @@ const list = (key, fallback) => {
 const config = {
   // ─── Identity ──────────────────────────────────────────────────────────────
   botName:    '',                // neeche defaults.botName se bharta hai
-  botVersion: '1.0.0',
+  botVersion: '2.0',
   menuBrand:  'ZAHID TECH',       // menu ki 2nd line me
   ownerName:  '',
   poweredBy:  '',
@@ -96,6 +96,7 @@ const config = {
     botFooter:    env('BOT_FOOTER',   '> 𝐏σєωяє∂ 𝐁у 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌹'),            // .setfooter
     ownerName:    env('OWNER_NAME',   '𝐙αнι∂ 𝐓є¢н𝐗'),                        // .setownername
     ownerNumber:  digits(process.env.OWNER_NUMBER) || '923363272354',          // .setownernumber (sirf dikhane ke liye)
+    botImage:     '',                                                        // .bot image (reply to image) — user ki apni image (base64), khaali ho to default bot.png
     prefix:       env('PREFIX',       '.'),                                     // .setprefix  (. , * / - ! # $ …)
     mode:         env('WORK_TYPE',    'public').toLowerCase() === 'private' ? 'private' : 'public',   // .mode public|private
 
