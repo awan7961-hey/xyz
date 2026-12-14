@@ -12,6 +12,7 @@ const fs   = require('fs');
 const path = require('path');
 const { getUptime } = require('../lib/functions');
 const { withForward } = require('../lib/newsletter');
+const { resolveBotImage } = require('../lib/settings');
 
 // Menu ki tasveer: assets/bot.png (na mile to sirf text)
 const IMAGE_PATH = path.join(__dirname, '..', 'assets', 'bot.png');
@@ -178,7 +179,8 @@ cmd({
   const foot = config.footer || `> Powered by ${config.botName || 'Bot'}`;
   const fullMenu = `${head}\n${blocks.join('\n')}\n${foot}`;
 
-  const image = menuImage();
+  // User ki apni bot image ho to wahi, warna default bot.png
+  const image = resolveBotImage(config.botImage, menuImage());
   if (image) {
     try {
       await sock.sendMessage(jid, withForward({ image, caption: fullMenu }), { quoted: msg });
