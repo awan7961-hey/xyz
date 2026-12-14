@@ -156,6 +156,72 @@ valueSetter({ pattern: 'setownernumber', key: 'ownerNumber', title: 'Owner Numbe
 valueSetter({ pattern: 'setprefix',      key: 'prefix',    title: 'Prefix',       hint: '!   (. , * / - ! # $ … koi bhi symbol, max 3)',
               validate: (v) => (S.isValidPrefix(v) ? '' : 'Prefix 1 se 3 symbol ka ho (letter / number / space nahi). Jaise: .  !  /  -  *  #') });
 
+// ═════════════════════════ BOT IMAGE (har user ki apni) ═════════════════════════
+//   Kisi image par reply karke `.bot image` likho — wo image tumhare bot ki
+//   ho jayegi (menu / menu2 / alive / welcome me tumhari image aayegi, Zahid
+//   ki default bot.png nahi). Database me save hoti hai (base64), restart
+//   par bhi rehti hai. `.bot image reset` se default wapas.
+const MAX_BOT_IMAGE_B64 = 600 * 1024;   // ~450KB image se zyada nahi (database halki rahe)
+async function streamToBuffer(stream) {
+  const chunks = [];
+  for await (const c of stream) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+  return Buffer.concat(chunks);
+}
+cmd({
+  pattern: 'bot',
+  desc: 'Apni bot image / identity dekho ya badlo',
+  category: 'settings',
+  rootOnly: true,
+  filename: __filename,
+}, async (conn, mek, m, ctx) => {
+  const { q = '', db, reply, prefix } = ctx;
+  const sub = q.trim().toLowerCase();
+  const me = S.profile(db);
+  if (!sub) {
+    return reply(
+      '🤖 *Meri Bot Identity*\n\n' +
+      `• Image: ${me.botImage ? '✅ Apni image lagi hai' : 'Default (bot.png)'}\n` +
+      `• Bot Name: ${me.botName}\n` +
+      `• Owner Name: ${me.ownerName}\n` +
+      `• Owner Number: ${me.ownerNumber || '(nahi set)'}\n` +
+      `• Footer: ${me.footer}\n\n` +
+      'Badalne ke liye:\n' +
+      `• Image: kisi image par reply karke \`${prefix}bot image\`\n` +
+      `• Image wapas default: \`${prefix}bot image reset\`\n` +
+      `• Naam/number/footer: \`${prefix}setbotname\`, \`${prefix}setownername\`, \`${prefix}setownernumber\`, \`${prefix}setfooter\``
+    );
+  }
+  if (sub === 'image reset') { db.set('botImage', ''); return reply('♻️ Bot image default (bot.png) par wapas.'); }
+  if (sub !== 'image') {
+    return reply(`❌ Samajh nahi aaya. Kisi image par reply karke \`${prefix}bot image\` likho, ya \`${prefix}bot\` likh kar dekho.`);
+  }
+  // Image download karo (quoted image — findMedia view-once/ephemeral bhi kholta hai)
+  const { findMedia } = require('../lib/functions');
+  const { downloadContentFromMessage } = require('wahab-baileys');
+  const found = findMedia(mek);
+  if (!found || found.type !== 'imageMessage') {
+    return reply(`❌ Pehle kisi image par reply karo, phir \`${prefix}bot image\` likho.`);
+  }
+  const node = found.message?.message?.imageMessage;
+  if (!node) return reply('❌ Image nahi mili — dobara reply karke koshish karo.');
+  let buf;
+  try {
+    buf = await streamToBuffer(await downloadContentFromMessage(node, 'image'));
+  } catch (e) { return reply(`❌ Image download nahi hui: ${e.message}`); }
+  if (!buf || !buf.length) return reply('❌ Image khaali mili.');
+  // Chhota karo (sharp ho to 640px JPEG, warna jaisa hai waisa) taake database halki rahe
+  try {
+    const sharp = require('sharp');
+    buf = await sharp(buf).resize(640, 640, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer();
+  } catch { /* sharp nahi — original hi rakho */ }
+  const b64 = buf.toString('base64');
+  if (b64.length > MAX_BOT_IMAGE_B64) {
+    return reply(`❌ Image bohat bari hai (${(buf.length / 1024).toFixed(0)} KB) — chhoti image (640px tak) bhejo.`);
+  }
+  db.set('botImage', b64);
+  return reply(`✅ Bot image save ho gayi (${(buf.length / 1024).toFixed(0)} KB).\nAb \`${prefix}menu\`, \`${prefix}menu2\` ya \`${prefix}alive\` par tumhari image aayegi.`);
+});
+
 // ═════════════════════════ SETTINGS DEKHO / RESET ═════════════════════════
 cmd({
     pattern:  'settings',
