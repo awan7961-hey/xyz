@@ -157,7 +157,7 @@ cmd({
                         `🌧️ *Barish ka chance:* ${rainChance}%\n` +
                         `💧 *Nami:* ${humidity}%\n` +
                         `💨 *Hawa:* ${windSpeed} km/h\n\n` +
-                        `_⚡ Powered by Awan-MD_ 💖`;
+                        `${ctx.config?.footer ? `${ctx.config.footer}` : ''}`;
 
         await conn.sendMessage(ctx.jid, { 
             image: imageBuffer, 
