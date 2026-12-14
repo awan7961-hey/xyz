@@ -36,10 +36,13 @@ function getStartTimestamp() {
 }
 
 // ─── Helper: Resize / crop card thumbnail via sharp or jimp ──────────────────
-async function getResizedCardThumbnail(customUrl) {
+// customBuffer: user ki apni bot image (Buffer) ho to wahi pehle istemal hoti hai
+async function getResizedCardThumbnail(customUrl, customBuffer) {
   let rawBuffer = null;
 
-  if (fs.existsSync(BOT_ASSET_IMAGE_PATH)) {
+  if (customBuffer && Buffer.isBuffer(customBuffer) && customBuffer.length) {
+    rawBuffer = customBuffer;
+  } else if (fs.existsSync(BOT_ASSET_IMAGE_PATH)) {
     try {
       rawBuffer = fs.readFileSync(BOT_ASSET_IMAGE_PATH);
     } catch {}
@@ -224,7 +227,9 @@ cmd({
     const uptimeSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
     const uptimeFmt = `${Math.floor(uptimeSec / 3600)}h ${Math.floor((uptimeSec % 3600) / 60)}m ${Math.floor(uptimeSec % 60)}s`;
 
-    const thumbnail = await getResizedCardThumbnail(config?.aliveImage);
+    // User ki apni bot image ho to wahi thumbnail bane, warna default
+    const myImgBuf = config?.botImage ? Buffer.from(String(config.botImage), 'base64') : null;
+    const thumbnail = await getResizedCardThumbnail(config?.aliveImage, (myImgBuf && myImgBuf.length > 1000) ? myImgBuf : null);
 
     const caption =
       `${getGreeting()}, *${pushName || 'User'}!*\n\n` +
