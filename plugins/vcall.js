@@ -1,10 +1,11 @@
 // plugins/vcall.js — .vping  .vcall  .vcallend   (AWAN-MD v2, ownerOnly)
-//   • DO engines (baileys-lite README se sabit):
-//       AUDIO source -> baileys-lite/voip (built-in engine, AUDIO ONLY —
-//                         "video files are rejected", is liye video is se
-//                         kabhi nahi chalegi)
-//       VIDEO source -> lib/voip (vendored, ffmpeg H.264 engine — bot me
-//                         video bhejne ka wahid tareeqa)
+//   • DO engines:
+//       AUDIO source -> baileys-lite/voip (built-in engine, AUDIO ONLY)
+//       VIDEO source -> lib/voip = baileys-lite 0.4.9 ka voip (relay theek,
+//                         audio wale jaisa) + purana ffmpeg video engine.
+//                         Video FFmpeg se (H.264), audio ffmpeg se alag
+//                         nikli hui .ogg (Opus) se — dono ek saath chalti
+//                         hain. startVideoOnFirst:true video start karta hai.
 //   • Workflow: kisi audio/video par reply karke .vcall <number> likho.
 //     Video par reply = video call, audio/voice note par reply = audio call.
 
@@ -49,6 +50,27 @@ function probeVideoSize(file) {
       const rot = text.match(/rotat\w*\D+(-?\d+(?:\.\d+)?)/i);
       if (rot && Math.abs(Math.round(+rot[1])) % 180 === 90) [w, h] = [h, w];
       resolve({ w, h });
+    });
+  });
+}
+
+// ---- video ki audio ALAG se nikalna (ffmpeg) ----
+// Naye lib/voip (baileys-lite 0.4.9) ka audio engine built-in hai — mp4 ke
+// andar wali AAC audio usko nahi chalti. Is liye video call se pehle ffmpeg
+// se audio track alag .ogg (Opus) file me nikalo: video FFmpeg se jayegi,
+// audio alag se — dono ek saath play hongi. Na nikle to null (phir video
+// file hi audio source banti hai, best-effort).
+function extractAudio(videoFile) {
+  return new Promise((resolve) => {
+    const out = path.join(os.tmpdir(), `vcall_audio_${Date.now()}.ogg`);
+    require('child_process').execFile(FFMPEG_BIN, ['-y', '-hide_banner', '-loglevel', 'error', '-i', videoFile, '-vn', '-c:a', 'libopus', '-b:a', '64k', out], { timeout: 60000 }, (err) => {
+      if (err || !fs.existsSync(out) || fs.statSync(out).size === 0) {
+        console.log('[vcall] audio extract fail:', err && err.message);
+        try { if (fs.existsSync(out)) fs.unlinkSync(out); } catch {}
+        return resolve(null);
+      }
+      console.log('[vcall] audio extracted:', out, fs.statSync(out).size, 'bytes');
+      resolve(out);
     });
   });
 }
@@ -261,27 +283,35 @@ cmd({
     const saved = await saveQuotedMedia(m, mek);
     if (!saved) return reply('❌ Pehle kisi video ya audio par reply karke command likhein.');
 
+    // Video source: pehle ffmpeg se audio ALAG nikalo (.ogg/Opus).
+    //  - 'audio' flag ho to sirf awaaz chahiye -> audio call (baileys-lite)
+    //  - warna video call (lib/voip): media = { audio, video } — video
+    //    FFmpeg se, audio alag se. Na nikle to video file hi dono kaam
+    //    karegi (best-effort, pehle wala tareeqa).
     let media = saved.file;
-    if (flags.audio && saved.kind === 'video') {
-      const a = saved.file.replace(/\.mp4$/, '_a.mp3');
-      fs.copyFileSync(saved.file, a);
-      media = a;
+    let extractedAudio = null;
+    let useVideoEngine = saved.kind === 'video';
+    let isAudioCall = !useVideoEngine;
+    if (saved.kind === 'video') {
+      extractedAudio = await extractAudio(saved.file);
+      if (flags.audio) {
+        // Sirf awaaz: nikli hui audio se audio call (baileys-lite engine)
+        if (extractedAudio) { media = extractedAudio; useVideoEngine = false; isAudioCall = true; }
+        else { const a = saved.file.replace(/\.mp4$/, '_a.mp3'); fs.copyFileSync(saved.file, a); media = a; }
+      } else if (extractedAudio) {
+        media = { audio: extractedAudio, video: saved.file };
+      }
     }
-    // NOTE: video par reply + 'audio' flag = video ki awaaz chahiye — wo
-    // baileys-lite engine nahi kar sakta (ffmpeg chahiye), is liye video
-    // source hamesha lib/voip engine se jata hai (neeche engine select).
-    const useVideoEngine = saved.kind === 'video';
-    const isAudioCall = !useVideoEngine;
     let videoCfg;
     if (useVideoEngine) {
-      const dims = await probeVideoSize(media);
+      const dims = await probeVideoSize(saved.file);
       videoCfg = pickVideoConfig(dims);
       console.log('[vcall] video source:', dims, '-> canvas:', videoCfg);
     }
     const loopAudio = isAudioCall && !flags.once;
 
     let remaining = numbers.length;
-    const cleanup = () => { for (const f of new Set([saved.file, media])) { try { fs.unlinkSync(f); } catch {} } };
+    const cleanup = () => { for (const f of new Set([saved.file, typeof media === 'string' ? media : null, extractedAudio].filter(Boolean))) { try { fs.unlinkSync(f); } catch {} } };
     const finishOne = () => { if (--remaining <= 0) cleanup(); };
 
     const list = [];
@@ -301,15 +331,9 @@ cmd({
       const number = numbers[i];
       if (i > 0) await sleep(CALL_GAP_MS);
       try {
-        // *** VIDEO KA ASAL FIX: startVideoOnFirst ***
-        // lib/voip video engine (ffmpeg) LOAD to ho jata hai (loadVideo), lekin
-        // START kabhi nahi hota — start sirf tab hota hai jab call connect hone
-        // par startVideoMidCall chale, aur wo sirf tab chalta hai jab ye option
-        // true ho. 'video:true/forceVideo:true' options ko ye engine parhta
-        // hi nahi (is liye pehle video kabhi start nahi hui — logs me ffmpeg
-        // process ki line hi nahi thi, phone par sirf loading aati thi).
-        // Audio alag se: video file ki audio WaAudioEngine alag se chalata
-        // hai (ffmpeg se video track, audio track alag) — yehi tareeqa hai.
+        // startVideoOnFirst: video engine connect hote hi start ho (ffmpeg).
+        // lib/voip ab baileys-lite 0.4.9 ka voip hai (relay theek) + purana
+        // ffmpeg video engine — video FFmpeg se, audio alag .ogg se.
         const call = await voip.call(number, media, videoCfg, { autoEndCall: !loopAudio, autoDowngrade: false, startVideoOnFirst: useVideoEngine && !flags.audio });
         const entry = { call, number };
         list.push(entry);
