@@ -1,4 +1,9 @@
-// plugins/vcall.js — .vping  .vcall  .vcallend   (AWAN-MD v2, ownerOnly)
+// plugins/vcall.js — .vping  .vcall  .vcallend   (AWAN-MD v2, ownerOnly + premium)
+//   • .vcall sirf PREMIUM users ke liye hai (premiumOnly:true — dev bypass,
+//     non-premium owner ko cmd.js se "Premium Only" deny milta hai).
+//     Premium .prem se milta hai (plugins/premium.js, list Supabase meta me).
+//   • .vping aur .vcallend par koi premium gate NAHI (vping diagnostic hai,
+//     vcallend sirf chalti call band karta hai — call shuru hi premium se hoti hai).
 //   • DO engines:
 //       AUDIO source -> baileys-lite/voip (built-in engine, AUDIO ONLY)
 //       VIDEO source -> lib/voip = baileys-lite 0.4.9 ka voip (relay theek,
@@ -321,6 +326,7 @@ cmd({
   desc: 'Reply ki hui video/audio ko call par play karo (loop, multi-user)',
   category: 'owner',
   ownerOnly: true,
+  premiumOnly: true,
   react: '📞',
   filename: __filename
 }, async (conn, mek, m, ctx) => {

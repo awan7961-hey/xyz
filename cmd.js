@@ -21,6 +21,7 @@
 //     devOnly      sirf bot developer       groupOnly  sirf group me
 //     privateOnly  sirf private chat me     adminOnly  group admin (ya owner/sudo)
 //     botAdmin     bot ka group admin hona zaroori
+//     premiumOnly  sirf premium users (dev bypass — .prem se list me add hota hai, lib/premium.js)
 //     dontAddCommandList: true   → menu me na dikhao
 //     on: 'body'   → command nahi, har text message par chalta hai
 //
@@ -578,6 +579,14 @@ async function handleMessage(sock, msg) {
   // Sudo users remain useful for commands explicitly marked adminOnly, but must
   // never be able to toggle automation or other owner configuration.
   if (def.ownerOnly && !isOwner)  return deny('Owner Only', 'Yeh command sirf bot owner ya developer chala sakta hai.');
+  // premiumOnly: owner hone ke baad bhi premium list me hona lazmi (dev bypass —
+  // isDev upar isOwner me aa jata hai, is liye dev yahan kabhi nahi rukta).
+  // Lazy require (import cycle se bachne ke liye).
+  if (def.premiumOnly && !isDev) {
+    const { isPremium } = require('./lib/premium');
+    const ok = await isPremium(senderNum);
+    if (!ok) return deny('👑 Premium Only', 'Ye feature sirf premium users ke liye hai. Dev se premium lena hoga.');
+  }
 
   const needsGroup = def.groupOnly || def.adminOnly || def.botAdmin;
   if (needsGroup && !isGroup)        return deny('Groups Only', 'Yeh command sirf group me chalti hai.');
