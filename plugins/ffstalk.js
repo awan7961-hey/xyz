@@ -213,7 +213,7 @@ cmd({
             txt += `*ꗝؖؖؖؖ➥🛡️ Guild: ᥫ᭡* *${data.guild.name}* (Lvl ${data.guild.level})\n`;
         }
 
-        txt += `\n${ctx.config?.footer || '⚡ Powered by Zahid TechX'}`;
+        if (ctx.config?.footer) txt += `\n${ctx.config.footer}`;
 
         // 4. Send Message with HD Canvas Card and Copy Button
         const messageContent = {
