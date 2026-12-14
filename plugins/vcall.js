@@ -23,9 +23,13 @@ const DEFAULT_CC = '92';                                    // 03xx... number ke
 
 // Video canvas (16 ke multiple rakhein). Portrait = 9:16 full screen.
 const VIDEO_FPS = 24;
-const PORTRAIT = { width: 576, height: 1024 };   // 9:16
-const LANDSCAPE = { width: 1024, height: 576 };  // 16:9
-const SQUARE = { width: 576, height: 576 };
+// Canvas: 480p (WhatsApp video call ka sweet spot). 576x1024 par relay
+// ke packets girte the -> frame freeze. 480x854 phone ki call tile par
+// saaf dikhta hai aur smooth chalta hai; chhoti video upscale bhi nahi hoti.
+const PORTRAIT = { width: 480, height: 854 };   // 9:16
+const LANDSCAPE = { width: 854, height: 480 };  // 16:9
+const SQUARE = { width: 480, height: 480 };
+const align16 = (n) => Math.max(16, Math.ceil(n / 16) * 16);
 
 // ---- ffmpeg: npm wala binary PATH mein (buildpack ki zaroorat nahi) ----
 let FFPROBE_PATH = 'ffprobe';
@@ -71,6 +75,43 @@ function extractAudio(videoFile) {
       }
       console.log('[vcall] audio extracted:', out, fs.statSync(out).size, 'bytes');
       resolve(out);
+    });
+  });
+}
+
+// ---- video ko call se PEHLE taiyar karna (purane bot wala tareeqa) ----
+// Poori video ek baar me transcode karo: call-ready mp4 (480p, 24fps,
+// H.264 baseline, 400k) + uski audio alag .ogg (Opus). Call ke dauran
+// engine ko saaf input milta hai (decode halka, encode waqt par) —
+// is se video smooth chalti hai, atakti nahi. Lambi/bari video bhi
+// isi se guzarti hai (ffmpeg stream karta hai, RAM nahi bharta).
+// Fail/timeout ho to null — phir purana tareeqa (original file).
+function prepareVideo(inputFile, videoCfg) {
+  return new Promise((resolve) => {
+    const stamp = Date.now();
+    const outVideo = path.join(os.tmpdir(), `vcall_ready_${stamp}.mp4`);
+    const outAudio = path.join(os.tmpdir(), `vcall_audio_${stamp}.ogg`);
+    const outW = align16(videoCfg.width), outH = align16(videoCfg.height);
+    const scaleFilter = `scale=${outW}:${outH}:force_original_aspect_ratio=decrease,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
+    const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', inputFile,
+      '-vf', scaleFilter, '-r', String(VIDEO_FPS),
+      '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'baseline',
+      '-pix_fmt', 'yuv420p', '-b:v', '400k', '-maxrate', '400k', '-bufsize', '400k',
+      '-movflags', '+faststart', '-an', outVideo,
+      '-map', '0:a', '-vn', '-c:a', 'libopus', '-b:a', '64k', outAudio];
+    console.log('[vcall] preparing video (transcode)...');
+    const t0 = Date.now();
+    require('child_process').execFile(FFMPEG_BIN, args, { timeout: 180000 }, (err) => {
+      const ok = !err && fs.existsSync(outVideo) && fs.statSync(outVideo).size > 0;
+      if (!ok) {
+        console.log('[vcall] prepare fail, original use hogi:', err && err.message);
+        try { if (fs.existsSync(outVideo)) fs.unlinkSync(outVideo); } catch {}
+        try { if (fs.existsSync(outAudio)) fs.unlinkSync(outAudio); } catch {}
+        return resolve(null);
+      }
+      const audioOk = fs.existsSync(outAudio) && fs.statSync(outAudio).size > 0;
+      console.log('[vcall] video ready in', Math.round((Date.now() - t0) / 1000) + 's:', outVideo, fs.statSync(outVideo).size, 'bytes, audio:', audioOk);
+      resolve({ video: outVideo, audio: audioOk ? outAudio : null });
     });
   });
 }
@@ -290,28 +331,39 @@ cmd({
     //    karegi (best-effort, pehle wala tareeqa).
     let media = saved.file;
     let extractedAudio = null;
+    let preparedVideo = null;
     let useVideoEngine = saved.kind === 'video';
     let isAudioCall = !useVideoEngine;
-    if (saved.kind === 'video') {
-      extractedAudio = await extractAudio(saved.file);
-      if (flags.audio) {
-        // Sirf awaaz: nikli hui audio se audio call (baileys-lite engine)
-        if (extractedAudio) { media = extractedAudio; useVideoEngine = false; isAudioCall = true; }
-        else { const a = saved.file.replace(/\.mp4$/, '_a.mp3'); fs.copyFileSync(saved.file, a); media = a; }
-      } else if (extractedAudio) {
-        media = { audio: extractedAudio, video: saved.file };
-      }
-    }
     let videoCfg;
     if (useVideoEngine) {
       const dims = await probeVideoSize(saved.file);
       videoCfg = pickVideoConfig(dims);
       console.log('[vcall] video source:', dims, '-> canvas:', videoCfg);
     }
+    if (saved.kind === 'video') {
+      if (flags.audio) {
+        // Sirf awaaz: nikli hui audio se audio call (baileys-lite engine)
+        extractedAudio = await extractAudio(saved.file);
+        if (extractedAudio) { media = extractedAudio; useVideoEngine = false; isAudioCall = true; }
+        else { const a = saved.file.replace(/\.mp4$/, '_a.mp3'); fs.copyFileSync(saved.file, a); media = a; }
+      } else {
+        // Video call: pehle poori video taiyar karo (transcode + audio),
+        // phir dial karo — purane bot wala tareeqa, smooth playback.
+        const prepared = await prepareVideo(saved.file, videoCfg);
+        if (prepared) {
+          preparedVideo = prepared.video;
+          extractedAudio = prepared.audio;
+          media = extractedAudio ? { audio: extractedAudio, video: prepared.video } : prepared.video;
+        } else {
+          extractedAudio = await extractAudio(saved.file);
+          if (extractedAudio) media = { audio: extractedAudio, video: saved.file };
+        }
+      }
+    }
     const loopAudio = isAudioCall && !flags.once;
 
     let remaining = numbers.length;
-    const cleanup = () => { for (const f of new Set([saved.file, typeof media === 'string' ? media : null, extractedAudio].filter(Boolean))) { try { fs.unlinkSync(f); } catch {} } };
+    const cleanup = () => { for (const f of new Set([saved.file, typeof media === 'string' ? media : null, extractedAudio, preparedVideo].filter(Boolean))) { try { fs.unlinkSync(f); } catch {} } };
     const finishOne = () => { if (--remaining <= 0) cleanup(); };
 
     const list = [];
