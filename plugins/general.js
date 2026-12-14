@@ -221,7 +221,7 @@ cmd({
     const prefix = String(config?.prefix || '.').trim();
     const ownerName = String(config?.ownerName || 'Owner').trim();
     const mode = typeof db?.get === 'function' ? db.get('mode') : (config?.mode || 'public');
-    const footer = String(config?.footer || `> Powered by ${botName}`).trim();
+    const footer = String(config?.footer || '').trim();
 
     const startMs = getStartTimestamp();
     const uptimeSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
