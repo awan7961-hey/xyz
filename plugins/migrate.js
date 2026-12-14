@@ -8,7 +8,7 @@
 //   hai, purane servers marne par khud activate karta hai, aur log me sab
 //   batata hai. Ye command sirf dekhne / zabardasti activate karne ke liye hai.
 
-const cmd = require('../cmd');
+const { cmd } = require('../cmd');
 
 function clog(tag, msg) { console.log(`[${tag}]`, msg); }
 
