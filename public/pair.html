@@ -109,6 +109,9 @@ h1 {
 .btn:active { transform: scale(.98); }
 .btn:disabled { opacity: .6; cursor: wait; transform: none; }
 
+/* ── Server select (ek se zyada server hon to dikhta hai) ── */
+.server-select { width: 100%; height: 48px; margin-top: 12px; padding: 0 14px; border-radius: 14px; background: rgba(0, 0, 0, .25); border: 1px solid var(--stroke); color: #fff; font: 500 .9rem 'Poppins', sans-serif; outline: 0; }
+
 /* ── Result ── */
 .result { display: none; margin-top: 16px; padding: 18px 14px 14px; border-radius: 20px; background: var(--glass-strong); border: 1px solid var(--stroke); }
 .result.show { display: block; animation: pop .35s ease; }
@@ -173,6 +176,8 @@ h1 {
       <input id="number" type="tel" inputmode="numeric" autocomplete="off" placeholder="923001234567" maxlength="20">
     </div>
 
+    <select id="server" class="server-select" style="display:none;" title="Server chunno — khali server par code jaldi banta hai"></select>
+
     <button class="btn" id="go">Generate Code</button>
 
     <div class="result" id="result">
@@ -197,12 +202,56 @@ h1 {
 </main>
 
 <script>
-// Bot isi server par hai to khali chhodo. Alag server ka bot chahiye to uska URL yahan likho:
-//   const API_BASE = 'https://mera-bot.up.railway.app';
-const API_BASE = '';
+// ───────── Servers: sab se khali server auto-chuno (scale fix 2026-12-14) ─────────
+// Yahan apne servers ke URLs likho. Khali ho to sirf yehi server (purana behavior).
+//   const SERVERS = ['https://srv1.herokuapp.com', 'https://srv2.herokuapp.com'];
+const SERVERS = [];
+
+let API_BASE = '';   // chunna hua server ('' = yehi server)
+const serverList = SERVERS.length ? SERVERS.map((u) => String(u).replace(/\/+$/, '')) : [''];
 
 const $ = (id) => document.getElementById(id);
-let rawCode = '', watchTimer = null;
+let rawCode = '', watchTimer = null, pollTimer = null;
+
+function serverLabel(u) {
+  if (!u) return 'Is server (yehi)';
+  try { return new URL(u).hostname; } catch (e) { return u; }
+}
+
+// Har server ka /api/info check karo — sab se kam load wala (kam online users)
+// auto-select karo. Bhar chuka server (online >= capacity) aakhri pasand hai.
+async function pickServer() {
+  const sel = $('server');
+  serverList.forEach((u) => {
+    const o = document.createElement('option');
+    o.value = u; o.textContent = serverLabel(u);
+    sel.appendChild(o);
+  });
+  sel.style.display = serverList.length > 1 ? 'block' : 'none';
+  if (serverList.length <= 1) { API_BASE = serverList[0] || ''; sel.value = API_BASE; return; }
+
+  let best = serverList[0], bestLoad = Infinity;
+  await Promise.all(serverList.map(async (u) => {
+    try {
+      const c = new AbortController();
+      const t = setTimeout(() => c.abort(), 4000);
+      const d = await (await fetch(`${u}/api/info`, { signal: c.signal, cache: 'no-store' })).json();
+      clearTimeout(t);
+      const online = Number(d.online) || 0, cap = Number(d.capacity) || 0;
+      const load = (cap && online >= cap) ? Infinity : online;   // bhar chuka server mat chuno
+      if (load < bestLoad) { bestLoad = load; best = u; }
+    } catch (e) { /* ye server jawab nahi de raha — chor do */ }
+  }));
+  API_BASE = best;
+  sel.value = best;
+  loadStats();
+}
+
+$('server').addEventListener('change', (e) => {
+  API_BASE = e.target.value;
+  clearInterval(pollTimer); clearInterval(watchTimer);   // doosre server ki line yahan nahi chalti
+  loadStats();
+});
 
 /* ───────── Result box ───────── */
 function show(text, cls, { code = false, help = '' } = {}) {
@@ -258,7 +307,7 @@ async function getCode() {
   const btn = $('go');
   btn.disabled = true; btn.textContent = 'Generating…';
   show('CODE BAN RAHA HAI…', 'wait');
-  clearInterval(watchTimer);
+  clearInterval(watchTimer); clearInterval(pollTimer);
 
   try {
     const res  = await fetch(`${API_BASE}/code?number=${num}`);
@@ -277,8 +326,12 @@ async function getCode() {
     } else if (state === 'reconnecting') {
       show('RECONNECTING…', 'wait', { help: 'Purana session mila, bot wapas connect ho raha hai.' });
       watch(num);
+    } else if (state === 'queued') {
+      show(`LINE ME ${data.position || ''}`, 'wait', { help: 'Line me ho. Code aate hi yahin dikhega — dobara click nahi karna.' });
+      pollPair(num);
     } else if (state === 'connection_in_progress') {
-      show('THORA RUKO', 'wait', { help: 'Pehli request abhi chal rahi hai, kuch second baad dobara dabao.' });
+      show('THORA RUKO', 'wait', { help: 'Pehli request abhi chal rahi hai — code aate hi yahin dikhega.' });
+      pollPair(num);
     } else {
       show(String(data.message || data.error || 'CODE NAHI BAN SAKA').toUpperCase(), 'err');
     }
@@ -287,6 +340,51 @@ async function getCode() {
   } finally {
     btn.disabled = false; btn.textContent = 'Generate Code';
   }
+}
+
+/* ───────── Line wale user ke liye poll — har 3s /pair-status ───────── */
+// /code dobara dabane se rate limit (8/10 min) khatam ho jati, is liye poll
+// halka /pair-status endpoint use karta hai. Code, connected ya error mile
+// to ruk jata hai — user ko dobara click nahi karna parta.
+function pollPair(num) {
+  clearInterval(pollTimer);
+  let tries = 0, fails = 0;
+  pollTimer = setInterval(async () => {
+    tries++;
+    try {
+      const data = await (await fetch(`${API_BASE}/pair-status?number=${num}`)).json();
+      fails = 0;
+      const state = data.state || data.status;
+      if (data.code) {
+        clearInterval(pollTimer);
+        rawCode = String(data.code).replace(/[^A-Za-z0-9]/g, '');
+        show(data.formatted || rawCode, '', {
+          code: true,
+          help: 'WhatsApp → <b>Linked Devices</b> → <b>Link with phone number</b> me yeh code daalo.',
+        });
+        watch(num);
+      } else if (state === 'already_connected') {
+        clearInterval(pollTimer);
+        show('✅ PEHLE SE CONNECTED', 'ok');
+      } else if (state === 'queued') {
+        show(`LINE ME ${data.position || ''}`, 'wait', { help: `Line me ${data.position || ''} number par ho. Code aate hi yahin dikhega — dobara click nahi karna.` });
+      } else if (state === 'reconnecting') {
+        show('RECONNECTING…', 'wait', { help: 'Purana session mila, bot wapas connect ho raha hai.' });
+      } else if (state === 'connection_in_progress') {
+        show('CODE BAN RAHA HAI…', 'wait');
+      } else if (state === 'cooldown') {
+        clearInterval(pollTimer);
+        show('THORA RUKO', 'wait', { help: data.message || 'Thori der baad dobara try karo.' });
+      } else {
+        clearInterval(pollTimer);
+        show(String(data.message || 'DOBARA TRY KARO').toUpperCase(), 'err');
+      }
+    } catch (e) {
+      fails++;
+      if (fails >= 3) { clearInterval(pollTimer); show('SERVER SE CONNECT NAHI HUA', 'err', { help: 'Internet check karo ya thori der baad try karo.' }); }
+    }
+    if (tries > 100) { clearInterval(pollTimer); show('TIME OUT', 'err', { help: '5 minute ho gaye — doosra server chun kar dobara try karo.' }); }   // ~5 minute
+  }, 3000);
 }
 
 $('go').addEventListener('click', getCode);
@@ -316,7 +414,7 @@ async function loadStats() {
     $('dot').classList.add('off'); $('liveTxt').textContent = 'OFFLINE';
   }
 }
-loadStats();
+pickServer().then(loadStats);   // pehle sab se khali server chuno, phir uske stats dikhao
 setInterval(loadStats, 10000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) loadStats(); });
 </script>
