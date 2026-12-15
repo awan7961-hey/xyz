@@ -37,6 +37,20 @@ function getStartTimestamp() {
 
 // ─── Helper: Resize / crop card thumbnail via sharp or jimp ──────────────────
 // customBuffer: user ki apni bot image (Buffer) ho to wahi pehle istemal hoti hai
+// FIX 6 (2026-12-15): 300x168 (16:9) — location card ka header WIDE hota hai,
+// square (300x300) thumbnail centre-crop hokar ZOOMED lagti thi. drama.js ke
+// processThumb jaisa: sharp + jimp cover/contain, jpeg q72, fallback me sirf
+// valid JPEG (isJpeg check) — non-JPEG raw kabhi jpegThumbnail me nahi bhejte.
+function isJpegBuffer(buf) {
+  return (
+    Buffer.isBuffer(buf) &&
+    buf.length > 50 &&
+    buf[0] === 0xff &&
+    buf[1] === 0xd8 &&
+    buf[2] === 0xff
+  );
+}
+
 async function getResizedCardThumbnail(customUrl, customBuffer) {
   let rawBuffer = null;
 
@@ -65,39 +79,37 @@ async function getResizedCardThumbnail(customUrl, customBuffer) {
 
   if (!rawBuffer || !rawBuffer.length) return Buffer.alloc(0);
 
-  // 1. Try sharp first
+  // 1. Try sharp first (16:9 — drama.js processThumb pattern)
   try {
     const sharp = require('sharp');
-    return await sharp(rawBuffer)
-      .resize(300, 300, { fit: 'cover', position: 'centre' })
-      .jpeg({ quality: 80 })
+    const out = await sharp(rawBuffer)
+      .resize(300, 168, { fit: 'cover', position: 'centre' })
+      .jpeg({ quality: 72 })
       .toBuffer();
+    if (isJpegBuffer(out)) return out;
   } catch {}
 
   // 2. Fallback to jimp
   try {
     const jimpModule = require('jimp');
-    const Jimp = jimpModule.Jimp || jimpModule;
+    const Jimp = jimpModule.Jimp || jimpModule.default || jimpModule;
     if (typeof Jimp.read === 'function') {
       const img = await Jimp.read(rawBuffer);
-      if (typeof img.cover === 'function') {
-        img.cover({ w: 300, h: 300 });
-      } else if (typeof img.resize === 'function') {
-        img.resize(300, 300);
-      }
-      if (typeof img.quality === 'function') {
-        img.quality(80);
-      }
-      if (typeof img.getBufferAsync === 'function') {
-        return await img.getBufferAsync(Jimp.MIME_JPEG || 'image/jpeg');
-      }
-      if (typeof img.getBuffer === 'function') {
-        return await img.getBuffer('image/jpeg');
-      }
+      if (typeof img.cover === 'function') img.cover(300, 168);
+      else if (typeof img.contain === 'function') img.contain(300, 168);
+      if (typeof img.quality === 'function') img.quality(72);
+      let out = null;
+      if (typeof img.getBufferAsync === 'function') out = await img.getBufferAsync(Jimp.MIME_JPEG || 'image/jpeg');
+      else if (typeof img.getBuffer === 'function') out = await img.getBuffer(Jimp.MIME_JPEG || 'image/jpeg');
+      if (isJpegBuffer(out)) return out;
     }
   } catch {}
 
-  return rawBuffer;
+  // Fallback: raw sirf tab jab pehle se valid JPEG ho aur ≤150KB (drama.js
+  // pattern) — non-JPEG (PNG/WebP) buffer jpegThumbnail me bheja to card par
+  // pic nahi aati / green map dikhta hai.
+  if (isJpegBuffer(rawBuffer) && rawBuffer.length <= 150 * 1024) return rawBuffer;
+  return Buffer.alloc(0);
 }
 
 // ═══════════════════════════════════════════════════════════════
