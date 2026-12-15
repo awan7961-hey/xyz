@@ -67,10 +67,11 @@ const IMAGE_TIMEOUT = 120000;
 function extractText(data) {
   if (typeof data === 'string') return data.trim();
   if (!data || typeof data !== 'object') return '';
-  const direct = data.response || data.result || data.answer || data.reply || data.text;
+  const direct = data.response || data.result || data.answer || data.reply || data.text || data.story;
   // NOTE: data.message kabhi jawab nahi hota — Omega DeepSeek apna `message`
   // field me user ka sawal wapas bhejta hai, aur `answer` khaali hota hai.
   // Agar message ko jawab maan liya to bot user ka sawal hi wapas bhej dega.
+  // `story` Prexzy story endpoints (advanced/quick) ke liye hai.
   if (typeof direct === 'string' && direct.trim()) return direct.trim();
   if (Array.isArray(direct)) {
     const joined = direct.filter((x) => typeof x === 'string').join('').trim();
@@ -115,10 +116,20 @@ function stringToImageBuffer(s) {
 
 function findImageUrl(data) {
   if (!data || typeof data !== 'object') return null;
-  const vals = [data.image_url, data.url, data.image, data.result, data.data?.image_url, data.data?.url, data.data?.result];
-  for (const v of vals) {
+  for (const v of [data.image_url, data.url, data.image]) {
     if (typeof v === 'string' && /^https?:\/\//i.test(v)) return v;
   }
+  // result kabhi string (link) hota hai, kabhi OBJECT {url, width, height}
+  // (Prexzy artly/toonme/fotor aise dete hain) — dono check karo.
+  const r = data.result ?? data.data?.result;
+  if (typeof r === 'string' && /^https?:\/\//i.test(r)) return r;
+  if (r && typeof r === 'object') {
+    for (const v of [r.url, r.image_url, r.image]) {
+      if (typeof v === 'string' && /^https?:\/\//i.test(v)) return v;
+    }
+  }
+  const d = data.data;
+  if (d && typeof d === 'object') return findImageUrl(d);
   return null;
 }
 
@@ -363,5 +374,129 @@ imageCmd('flux', 'Generate an image with AI (Pollinations Flux)', [IMAGE.pollina
 imageCmd('flux2', 'Generate an image with AI (Omega Flux)', [IMAGE.omegaFlux, IMAGE.pollinations]);
 imageCmd('genimage', 'Generate an image (Prexzy GenImage)', [IMAGE.prexzyGenImage, IMAGE.pollinations]);
 imageCmd('img', 'Generate an image (Prexzy ChatPro)', [IMAGE.prexzyChatPro, IMAGE.pollinations]);
+
+// ── v2 tables (generated from live probe 2026-12-15, probe-all-2026-12-15.json) ──
+// Prexzy text: [command, endpoint, param, status] — WORKING + LIMITED + MAYBE
+const PREXZY_TEXT = [
+  ['voiceai', 'aichat-voiceai', 'prompt', 'WORKING'],
+  ['zag', 'aichat-zag', 'prompt', 'WORKING'],
+  ['seek', 'ai-seek', 'prompt', 'WORKING'],
+  ['jemini', 'jemini', 'prompt', 'WORKING'],
+  ['ark', 'ark', 'prompt', 'WORKING'],
+  ['bookwitch', 'bookwitch', 'prompt', 'WORKING'],
+  ['aiserv', 'aiserv', 'prompt', 'WORKING'],
+  ['atomesus', 'atomesus', 'prompt', 'WORKING'],
+  ['aiw3', 'aiw3', 'prompt', 'WORKING'],
+  ['dataplazma', 'dataplazma', 'prompt', 'WORKING'],
+  ['concise', 'concise', 'prompt', 'WORKING'],
+  ['deloris', 'deloris', 'prompt', 'WORKING'],
+  ['charart', 'charart', 'prompt', 'WORKING'],
+  ['chatbotx', 'chatbotx', 'prompt', 'WORKING'],
+  ['laguna', 'laguna-xs-2-1', 'text', 'WORKING'],
+  ['chatbotai', 'chatbotai', 'prompt', 'WORKING'],
+  ['makeform', 'makeform', 'prompt', 'WORKING'],
+  ['feelbetter', 'feelbetterbot', 'prompt', 'WORKING'],
+  ['mathful', 'mathful', 'prompt', 'WORKING'],
+  ['nemotronultra', 'nemotron-3-ultra-550b-a55b', 'text', 'WORKING'],
+  ['merlin', 'getmerlin', 'prompt', 'WORKING'],
+  ['nemotronsuper', 'nemotron-3-5-super-vl-120b-a12b', 'text', 'WORKING'],
+  ['nemotronlightning', 'nemotron-3-5-lightning-30b-a3b', 'text', 'WORKING'],
+  ['nemotronnano', 'nemotron-3-nano-omni-30b-a3b-reasoning', 'text', 'WORKING'],
+  ['oiihub', 'oiihub', 'prompt', 'WORKING'],
+  ['muslimai', 'muslimai', 'prompt', 'WORKING'],
+  ['olabiba', 'olabiba', 'prompt', 'WORKING'],
+  ['powerbrain', 'powerbrain', 'prompt', 'WORKING'],
+  ['openindex', 'openindex', 'prompt', 'WORKING'],
+  ['chatpro', 'chatpro', 'text', 'WORKING'],
+  ['udesire', 'udesire', 'prompt', 'WORKING'],
+  ['minimax', 'minimax-m3-1-flash', 'text', 'WORKING'],
+  ['norestrictions', 'aiwithnorestrictions', 'prompt', 'LIMITED'],
+  ['appzone', 'appzoneai', 'prompt', 'LIMITED'],
+  ['chatbot', 'chat-bot', 'prompt', 'LIMITED'],
+  ['deepseek4', 'deepseek-v4-1-flash-1017', 'text', 'LIMITED'],
+  ['gemma', 'gemma-4-31b', 'text', 'LIMITED'],
+  ['mimo', 'mimo-v2-6-flash', 'text', 'LIMITED'],
+  ['minicpm', 'minicpm-v-4-7-1b', 'text', 'LIMITED'],
+  ['minicpm2', 'minicpm-v-4-7-35b-a3b', 'text', 'LIMITED'],
+  ['minicpm3', 'minicpm5-2b', 'text', 'LIMITED'],
+  ['qwen3', 'qwen3-8-27b', 'text', 'LIMITED'],
+  ['notrack', 'notrack', 'prompt', 'LIMITED'],
+  ['glm', 'glm-5-3-flash', 'text', 'LIMITED'],
+  ['chatbot2', 'chatbot', 'text', 'MAYBE'],
+  ['story', 'advanced', 'text', 'MAYBE'],
+  ['shortstory', 'quick', 'text', 'MAYBE'],
+];
+// Luxury text: [command, path] — all WORKING (?text=)
+const LUXURY_TEXT = [
+  ['ayaexpanse', 'cohere/aya-expanse-32b'],
+  ['ayavision', 'cohere/aya-vision-32b'],
+  ['commandaplus', 'cohere/command-a-plus'],
+  ['commandareasoning', 'cohere/command-a-reasoning'],
+  ['commandatranslate', 'cohere/command-a-translate'],
+  ['commandavision', 'cohere/command-a-vision'],
+  ['commandr', 'cohere/command-r-08-2024'],
+  ['commandrplus', 'cohere/command-r-plus-08-2024'],
+  ['commandr7b', 'cohere/command-r7b-12-2024'],
+  ['northcode', 'cohere/north-mini-code'],
+  ['northtranslate', 'cohere/north-small-translate'],
+  ['tinyearth', 'cohere/tiny-aya-earth'],
+  ['tinyfire', 'cohere/tiny-aya-fire'],
+  ['tinyglobal', 'cohere/tiny-aya-global'],
+  ['tinywater', 'cohere/tiny-aya-water'],
+  ['sensenova', 'sensenova/sensenova-6.8-flash-lite'],
+];
+// Prexzy image: [command, endpoint, status] — WORKING + LIMITED (?prompt=)
+const PREXZY_IMG = [
+  ['artly', 'artly', 'WORKING'],
+  ['toonme', 'toonme', 'WORKING'],
+  ['fotor', 'fotor', 'WORKING'],
+  ['zimage', 'zimage', 'LIMITED'],
+];
+
+// Omega DeepSeek v2 (MAYBE — 200 lekin khaali reply; fallback lagta hai)
+TEXT.omegaDeepseek2 = {
+  label: 'Omega DeepSeek V2 (MAYBE)',
+  url: () => 'https://api.omegatech.app/api/ai/deepseek2',
+  params: (p) => ({ action: 'chat', message: p }),
+  timeout: TEXT_TIMEOUT,
+};
+
+// Generic builders — har endpoint apne sahi param ke saath
+function prexzyText(epName, param) {
+  return {
+    label: `Prexzy ${epName}`,
+    url: () => `https://prexzyapis.com/ai/${epName}`,
+    params: (p) => ({ [param]: p }),
+    timeout: TEXT_TIMEOUT,
+  };
+}
+function luxuryText(path) {
+  return {
+    label: `Luxury ${path}`,
+    url: () => `https://luxurystudioweb.com/ai/api/${path}`,
+    params: (p) => ({ text: p }),
+    timeout: TEXT_TIMEOUT,
+  };
+}
+function prexzyImage(epName) {
+  return {
+    label: `Prexzy ${epName}`,
+    url: () => `https://prexzyapis.com/ai/${epName}`,
+    params: (p) => ({ prompt: p }),
+    timeout: IMAGE_TIMEOUT,
+  };
+}
+
+// ── v2 COMMANDS: har row se aik command, fallback Minato Chat ──────────────
+for (const [pattern, ep, param, status] of PREXZY_TEXT) {
+  textCmd(pattern, `Ask ${pattern} (Prexzy${status === 'LIMITED' ? ' — may be rate-limited' : ''})`, [prexzyText(ep, param), TEXT.minatoChat]);
+}
+for (const [pattern, path] of LUXURY_TEXT) {
+  textCmd(pattern, `Ask ${pattern} (Luxury)`, [luxuryText(path), TEXT.minatoChat]);
+}
+for (const [pattern, ep] of PREXZY_IMG) {
+  imageCmd(pattern, `Generate an image (Prexzy ${ep})`, [prexzyImage(ep), IMAGE.pollinations]);
+}
+textCmd('deepseekomega', 'Ask DeepSeek V2 (Omega)', [TEXT.omegaDeepseek2, TEXT.minatoChat]);
 
 module.exports = { extractText, isImageBuffer, stringToImageBuffer, findImageUrl, TEXT, IMAGE, runTextChain, runImageChain };
