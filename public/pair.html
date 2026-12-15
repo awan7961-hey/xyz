@@ -322,9 +322,13 @@ async function getCode() {
       });
       watch(num);
     } else if (state === 'already_connected') {
-      // FIX 2026-12-14 raat: sirf badge nahi — server ka message bhi dikhao
-      // (kis server par connected hai), warna "0 connected" ke saath badge jhooth lagta hai.
+      // FIX 2026-12-15: /code ka "already connected" doosre server ki lease
+      // par bhi aa sakta hai (number wahan nahi chal raha). Badge ke saath
+      // message dikhao (kis server par) aur agar number IS server par live
+      // nahi hai to watch() chalao — purane jaisa, page khud "BOT CONNECTED"
+      // ho jata hai jab number yahan aa jaye.
       show('✅ PEHLE SE CONNECTED', 'ok', { help: data.message || '' });
+      try { const st = await (await fetch(`${API_BASE}/status?number=${num}`)).json(); if (!st.isConnected) watch(num); } catch (e) { /* badge waisa hi rahe */ }
     } else if (state === 'reconnecting') {
       show('RECONNECTING…', 'wait', { help: 'Purana session mila, bot wapas connect ho raha hai.' });
       watch(num);
