@@ -1,527 +1,367 @@
-// plugins/ai.js — AI Zone (All AI Models, Image Gen, Enhance, Search, Info)
-
 'use strict';
+// plugins/ai.js — AI Zone (NEW FILE, 2026-12-15 — purani file replace ki gayi)
+// ─────────────────────────────────────────────────────────────────────────────
+//   KOI KEY NAHI. Pollinations key, Gemini key, GPT key — sab nikal diye.
+//   Sirf no-key endpoints. Har command me FALLBACK chain hai: pehli API
+//   jawab na de (ya khaali jawab de) to dusri lag jati hai.
+//
+//   SAARI ENDPOINTS UPAR (is table me) — neeche sirf commands hain.
+//   Har endpoint LIVE test karke likha gaya hai (2026-12-15).
+//
+//   WORKING (live 200 + asal jawab):
+//     Pollinations text  text.pollinations.ai/<prompt>?model=openai
+//     Minato chat/gpt/gemini/mistral  minato-api.onrender.com/api/ai/*
+//       ?apikey=minato&text=<prompt>  -> { result: "..." }
+//     Prexzy gemini      prexzyapis.com/ai/gemini?prompt=<prompt>
+//     Prexzy askgpt5     prexzyapis.com/ai/askgpt5?prompt=<prompt>
+//     Prexzy aiwriter    prexzyapis.com/ai/aiwriter-chat?prompt=<prompt> (gpt-4o-mini)
+//     Luxury command-a   luxurystudioweb.com/ai/api/cohere/command-a?text=<prompt>
+//     Pollinations image image.pollinations.ai/prompt/<prompt>?model=flux
+//     Omega flux         api.omegatech.app/api/ai/flux?prompt=<prompt> (direct PNG)
+//     Prexzy genimage    prexzyapis.com/ai/genimage?prompt=<prompt> (slow ~60s)
+//     Prexzy chatpro-img prexzyapis.com/ai/chatpro-image?prompt=<prompt>
+//   DEAD (is file me NAHI hain — dobara mat daalna):
+//     Minato image/upscale — HTTP 200 milta hai lekin `result` string me
+//       image ke RAW bytes LOSSY hain: server ne binary ko UTF-8 string
+//       banate waqt invalid bytes ko U+FFFD se replace kar diya hai.
+//       latin1 se wapas Buffer banao to bhi sharp decode FAIL karta hai
+//       ("unsupported image format"). Is liye Minato se image NAHI mil sakti.
+//       (Minato TEXT endpoints theek hain — sirf image/upscale dead hain.)
+//   LIMITED (endpoint sahi, abhi daily limit par — baad me chal sakta hai):
+//     Prexzy deepseek-v4-flash / deepseek-v4-1-flash (?text=) — 503 daily limit
+//   MAYBE (200 milta hai lekin jawab khaali hota hai — fallback lagta hai):
+//     Omega deepseek     api.omegatech.app/api/ai/deepseek?message=<prompt>
+//       -> 200, { answer: "" } — khaali ho to fallback
+//   DEAD (is file me NAHI hain — dobara mat daalna):
+//     Omega gpt (500 upstream 404), claude (cookie required), gpt4o/gpt4o_mini/
+//     llama31/apertus/copilot/chatgpt_5_mini (404 routes removed),
+//     Omega gemini (500 header overflow), mistral (500 upstream 401),
+//     Omega sdxl (500 upstream DNS dead), Pollinations deepseek/gemini models
+//     (404 "isn't on the Classic API" — sirf model=openai free hai),
+//     Luxury mistral-small (model does not exist), big-pickle (discontinued),
+//     Prexzy artly (502), Prexzy glm-5-3 (503 limit, untested param).
+//   NOTE: OmegaTech text endpoints ?prompt= NAHI lete — har model ka apna
+//   param hai (?message= / ?question= / action=chat). Isi liye purani file
+//   fail ho rahi thi. Prexzy me bhi param endpoint ke hisab se alag hai
+//   (?text= vs ?prompt=) — har endpoint apne sahi param ke saath likha hai.
+//
+//   Category sirf 'ai' hai (saari commands AI section me dikhengi).
+//   Koi alias nahi — sirf seedhi commands. Duplicates numbered hain:
+//   .gpt/.gpt2/.gpt3 (alag providers), .gemini/.gemini2, .deepseek/.deepseek2/.deepseek3.
+//   Bot replies ENGLISH me hain (nayi commands ka rule).
 
 const { cmd } = require('../cmd');
-const axios   = require('axios');
-const config  = require('../config');
+const axios = require('axios');
+const config = require('../config');
 
-// ── API: Pollinations (free). Key ho to .env me POLLINATIONS_KEY daalo ───────
-const MODEL  = 'openai';
 const SYSTEM = `You are ${config.botName}, a friendly WhatsApp assistant. ` +
   'Reply in the same language the user writes (Roman Urdu, Urdu, Hindi or English). Keep answers clear and reasonably short.';
 
-async function askPollinations(prompt, model = MODEL) {
-  const enc = encodeURIComponent(prompt);
-  const key = config.keys.pollinations;
-  const tries = [];
-  if (key) tries.push([`https://gen.pollinations.ai/text/${enc}`, { model, system: SYSTEM, key }]);
-  tries.push([`https://text.pollinations.ai/${enc}`, { model, system: SYSTEM }]);
-  tries.push([`https://gen.pollinations.ai/text/${enc}`, { model, system: SYSTEM }]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const TEXT_TIMEOUT = 60000;
+const IMAGE_TIMEOUT = 120000;
 
-  let last;
-  for (const [url, params] of tries) {
-    try {
-      const { data } = await axios.get(url, { params, timeout: 60000, responseType: 'text', transformResponse: (d) => d });
-      const out = String(data || '').trim();
-      if (out) return out;
-    } catch (e) { last = e; }
+// ── Text helpers ─────────────────────────────────────────────────────────────
+
+/** Kisi bhi text API response se jawab nikalo (field har provider ka alag hai). */
+function extractText(data) {
+  if (typeof data === 'string') return data.trim();
+  if (!data || typeof data !== 'object') return '';
+  const direct = data.response || data.result || data.answer || data.reply || data.text;
+  // NOTE: data.message kabhi jawab nahi hota — Omega DeepSeek apna `message`
+  // field me user ka sawal wapas bhejta hai, aur `answer` khaali hota hai.
+  // Agar message ko jawab maan liya to bot user ka sawal hi wapas bhej dega.
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  if (Array.isArray(direct)) {
+    const joined = direct.filter((x) => typeof x === 'string').join('').trim();
+    if (joined) return joined;
   }
-  throw new Error(`AI server jawab nahi de raha${last ? ` (${last.response?.status || last.message})` : ''}. ` +
-    '.env me POLLINATIONS_KEY (enter.pollinations.ai) daal kar dekho.');
+  if (direct && typeof direct === 'object') {
+    const nested = direct.text || direct.response || direct.result;
+    if (Array.isArray(nested)) {
+      const joined = nested.filter((x) => typeof x === 'string').join('').trim();
+      if (joined) return joined;
+    }
+    if (typeof nested === 'string' && nested.trim()) return nested.trim();
+  }
+  const inner = data.data;
+  if (typeof inner === 'string' && inner.trim()) return inner.trim();
+  if (inner && typeof inner === 'object') return extractText(inner);
+  return '';
 }
 
-// ── API: Google Gemini (official, free key: aistudio.google.com → .env GEMINI_API_KEY) ──
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+function isImageBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 100) return false;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true; // JPEG
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true; // PNG
+  if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) return true; // WEBP
+  return false;
+}
 
-async function askGemini(prompt) {
-  if (!config.keys.gemini) return askPollinations(prompt, 'gemini');   // key nahi to fallback
+/**
+ * JSON string me chhupa RAW image data (Minato style) — pehle chars se pehchano:
+ * JPEG 0xFF 0xD8, PNG 0x89 'P' 'N' 'G'. latin1 se wapas Buffer banao.
+ */
+function stringToImageBuffer(s) {
+  if (typeof s !== 'string' || s.length < 100) return null;
+  const c0 = s.charCodeAt(0);
+  const c1 = s.charCodeAt(1);
+  if ((c0 === 0xff && c1 === 0xd8) || (c0 === 0x89 && s.slice(1, 4) === 'PNG')) {
+    const buf = Buffer.from(s, 'latin1');
+    return isImageBuffer(buf) ? buf : null;
+  }
+  return null;
+}
 
-  const { data } = await axios.post(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-    { systemInstruction: { parts: [{ text: SYSTEM }] }, contents: [{ parts: [{ text: prompt }] }] },
-    { params: { key: config.keys.gemini }, timeout: 60000 });
+function findImageUrl(data) {
+  if (!data || typeof data !== 'object') return null;
+  const vals = [data.image_url, data.url, data.image, data.result, data.data?.image_url, data.data?.url, data.data?.result];
+  for (const v of vals) {
+    if (typeof v === 'string' && /^https?:\/\//i.test(v)) return v;
+  }
+  return null;
+}
 
-  const out = data?.candidates?.[0]?.content?.parts?.map((p) => p.text).join('').trim();
-  if (!out) throw new Error('Gemini ne khali jawab diya');
+async function downloadImage(url, label) {
+  const res = await axios.get(url, {
+    responseType: 'arraybuffer', timeout: IMAGE_TIMEOUT, maxRedirects: 5,
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' },
+    validateStatus: () => true,
+  });
+  const buf = Buffer.from(res.data || []);
+  if (res.status < 400 && isImageBuffer(buf)) return buf;
+  throw new Error(`${label}: image download HTTP ${res.status}`);
+}
+
+// ── ENDPOINTS (upar — saari yahin) ───────────────────────────────────────────
+// Har text endpoint: { label, url(prompt), params(prompt), timeout }
+// Har image endpoint: { label, url(prompt), params(prompt), timeout, kind }
+
+const TEXT = {
+  pollinations: {
+    label: 'Pollinations',
+    url: (p) => `https://text.pollinations.ai/${encodeURIComponent(p)}`,
+    params: () => ({ model: 'openai', system: SYSTEM }),
+    timeout: 30000, // 30s — jawab na aaye to fallback (Minato) tez lage
+  },
+  minatoChat: {
+    label: 'Minato Chat',
+    url: () => 'https://minato-api.onrender.com/api/ai/chat',
+    params: (p) => ({ apikey: 'minato', text: p }),
+    timeout: TEXT_TIMEOUT,
+  },
+  minatoGpt: {
+    label: 'Minato GPT',
+    url: () => 'https://minato-api.onrender.com/api/ai/gpt',
+    params: (p) => ({ apikey: 'minato', text: p }),
+    timeout: TEXT_TIMEOUT,
+  },
+  minatoGemini: {
+    label: 'Minato Gemini',
+    url: () => 'https://minato-api.onrender.com/api/ai/gemini',
+    params: (p) => ({ apikey: 'minato', text: p }),
+    timeout: TEXT_TIMEOUT,
+  },
+  minatoMistral: {
+    label: 'Minato Mistral',
+    url: () => 'https://minato-api.onrender.com/api/ai/mistral',
+    params: (p) => ({ apikey: 'minato', text: p }),
+    timeout: TEXT_TIMEOUT,
+  },
+  prexzyGemini: {
+    label: 'Prexzy Gemini',
+    url: () => 'https://prexzyapis.com/ai/gemini',
+    params: (p) => ({ prompt: p }),
+    timeout: TEXT_TIMEOUT,
+  },
+  prexzyAskGpt5: {
+    label: 'Prexzy AskGPT5',
+    url: () => 'https://prexzyapis.com/ai/askgpt5',
+    params: (p) => ({ prompt: p }),
+    timeout: 90000,
+  },
+  prexzyAiWriter: {
+    label: 'Prexzy AI Writer (GPT-4o mini)',
+    url: () => 'https://prexzyapis.com/ai/aiwriter-chat',
+    params: (p) => ({ prompt: p }),
+    timeout: TEXT_TIMEOUT,
+  },
+  prexzyDeepseek: {
+    label: 'Prexzy DeepSeek V4 Flash (LIMITED)',
+    url: () => 'https://prexzyapis.com/ai/deepseek-v4-flash',
+    params: (p) => ({ text: p }),
+    timeout: TEXT_TIMEOUT,
+  },
+  prexzyDeepseek2: {
+    label: 'Prexzy DeepSeek V4.1 Flash (LIMITED)',
+    url: () => 'https://prexzyapis.com/ai/deepseek-v4-1-flash',
+    params: (p) => ({ text: p }),
+    timeout: TEXT_TIMEOUT,
+  },
+  luxuryCommandA: {
+    label: 'Luxury Command A',
+    url: () => 'https://luxurystudioweb.com/ai/api/cohere/command-a',
+    params: (p) => ({ text: p }),
+    timeout: TEXT_TIMEOUT,
+  },
+  omegaDeepseek: {
+    label: 'Omega DeepSeek (MAYBE — empty reply possible)',
+    url: () => 'https://api.omegatech.app/api/ai/deepseek',
+    params: (p) => ({ message: p }),
+    timeout: TEXT_TIMEOUT,
+  },
+};
+
+const IMAGE = {
+  pollinations: {
+    label: 'Pollinations Flux',
+    url: (p) => `https://image.pollinations.ai/prompt/${encodeURIComponent(p)}`,
+    params: () => ({ model: 'flux', width: 1024, height: 1024, nologo: true, seed: Math.floor(Math.random() * 1e6) }),
+    timeout: IMAGE_TIMEOUT,
+  },
+  omegaFlux: {
+    label: 'Omega Flux',
+    url: () => 'https://api.omegatech.app/api/ai/flux',
+    params: (p) => ({ prompt: p }),
+    timeout: IMAGE_TIMEOUT,
+  },
+  prexzyGenImage: {
+    label: 'Prexzy GenImage',
+    url: () => 'https://prexzyapis.com/ai/genimage',
+    params: (p) => ({ prompt: p }),
+    timeout: IMAGE_TIMEOUT,
+  },
+  prexzyChatPro: {
+    label: 'Prexzy ChatPro Image',
+    url: () => 'https://prexzyapis.com/ai/chatpro-image',
+    params: (p) => ({ prompt: p }),
+    timeout: IMAGE_TIMEOUT,
+  },
+};
+
+// ── Fetch with fallback ──────────────────────────────────────────────────────
+
+async function fetchTextOne(ep, prompt) {
+  const { data } = await axios.get(ep.url(prompt), {
+    params: ep.params(prompt), timeout: ep.timeout, responseType: 'text',
+    transformResponse: [(d) => d],
+    validateStatus: () => true,
+  });
+  let parsed = data;
+  try { parsed = JSON.parse(data); } catch { /* plain text */ }
+  const out = extractText(parsed);
+  if (!out) throw new Error(`${ep.label}: empty reply`);
   return out;
 }
 
-// ── API: Pollinations image (free) ───────────────────────────────────────────
-async function generateImage(prompt) {
-  const enc = encodeURIComponent(prompt);
-  const q   = { model: 'flux', width: 1024, height: 1024, nologo: true, seed: Math.floor(Math.random() * 1e6) };
-  const tries = [];
-  if (config.keys.pollinations) tries.push([`https://gen.pollinations.ai/image/${enc}`, { ...q, key: config.keys.pollinations }]);
-  tries.push([`https://image.pollinations.ai/prompt/${enc}`, q]);
-  tries.push([`https://gen.pollinations.ai/image/${enc}`, q]);
-
-  let last;
-  for (const [url, params] of tries) {
+/** Chain: pehli endpoint fail/khaali ho to agli — pehla kamyab jawab return. */
+async function runTextChain(chain, prompt) {
+  let lastErr = null;
+  for (const ep of chain) {
     try {
-      const res = await axios.get(url, { params, timeout: 90000, responseType: 'arraybuffer' });
-      if (String(res.headers['content-type']).startsWith('image/')) return Buffer.from(res.data);
-    } catch (e) { last = e; }
+      return await fetchTextOne(ep, prompt);
+    } catch (e) {
+      lastErr = e;
+      console.error(`[ai] ${ep.label} fail:`, e.message);
+    }
   }
-  throw new Error(`Image nahi ban saki${last ? ` (${last.response?.status || last.message})` : ''}. POLLINATIONS_KEY try karo.`);
+  throw new Error(`All AI services failed.${lastErr ? ` Last: ${String(lastErr.message).slice(0, 120)}` : ''}`);
 }
 
-// ── API: LuxuryStudioWeb AI Models Helper ────────────────────────────────────
-async function askLuxuryAI(endpoint, prompt) {
-  const { data } = await axios.get(endpoint, {
-    params: { text: prompt },
-    timeout: 60000
+/** Image endpoint se Buffer: direct image, ya JSON (link / raw string). */
+async function fetchImageOne(ep, prompt) {
+  const res = await axios.get(ep.url(prompt), {
+    params: ep.params(prompt), timeout: ep.timeout, responseType: 'arraybuffer',
+    validateStatus: () => true,
   });
-
-  if (typeof data === 'string') return data.trim();
-  if (data?.success === false || data?.status === 'error') {
-    const detail = data?.error?.message || data?.error || data?.message || 'endpoint error';
-    throw new Error(String(detail));
+  const buf = Buffer.from(res.data || []);
+  const cType = String(res.headers['content-type'] || '');
+  if (res.status < 400 && cType.startsWith('image/') && isImageBuffer(buf)) return buf;
+  // JSON jawab: link, ya raw image string.
+  // NOTE: Minato JSON me image ke RAW bytes (0xFF 0xD8...) literal hote hain.
+  // UTF-8 decode unko U+FFFD (replacement char) bana deta hai aur JPEG magic
+  // khatam ho jata hai. Is liye pehle LATIN1 se parse karo (har byte -> U+00XX),
+  // phir stringToImageBuffer wapas Buffer bana leta hai. UTF-8 sirf fallback.
+  let parsed = null;
+  for (const enc of ['latin1', 'utf8']) {
+    try { parsed = JSON.parse(buf.toString(enc)); break; } catch { /* agla */ }
   }
-  const resText = data?.response || data?.reply || data?.answer || data?.result || data?.text || data?.message || data?.data;
-  if (typeof resText === 'string') return resText.trim();
-  if (typeof resText === 'object') return JSON.stringify(resText, null, 2);
-  throw new Error('AI server se sahi jawab nahi mila.');
-}
-
-// ── API: Omegatech Text Models Helper ────────────────────────────────────────
-async function askOmegatechText(modelId, prompt) {
-  const { data } = await axios.get(`https://api.omegatech.app/api/ai/${modelId}`, {
-    params: { prompt },
-    timeout: 60000
-  });
-
-  if (typeof data === 'string') return data.trim();
-  if (data?.success === false || data?.status === 'error') {
-    const detail = data?.error?.message || data?.error || data?.message || 'endpoint error';
-    throw new Error(String(detail));
+  if (parsed) {
+    const raw = stringToImageBuffer(parsed.result || parsed.data?.result || '');
+    if (raw) return raw;
+    const url = findImageUrl(parsed);
+    if (url) return await downloadImage(url, ep.label);
   }
-  const resText = data?.data?.response || data?.data?.answer || data?.data?.result || data?.data?.text ||
-                  data?.response || data?.reply || data?.answer || data?.result || data?.text || data?.message ||
-                  (typeof data?.data === 'string' ? data.data : null);
-  if (resText) return String(resText).trim();
-  throw new Error('Omegatech AI se jawab nahi mila.');
+  const rawDirect = stringToImageBuffer(buf.toString('latin1'));
+  if (rawDirect) return rawDirect;
+  throw new Error(`${ep.label}: no image (HTTP ${res.status})`);
 }
 
-async function askModelWithFallback(primary, prompt, label) {
-  try { return await primary(); }
-  catch (primaryError) {
-    const fallback = await askPollinations(prompt);
-    return `⚠️ ${label} service is temporarily unavailable; general AI fallback:\n\n${fallback}`;
+async function runImageChain(chain, prompt) {
+  let lastErr = null;
+  for (const ep of chain) {
+    try {
+      return await fetchImageOne(ep, prompt);
+    } catch (e) {
+      lastErr = e;
+      console.error(`[ai] ${ep.label} image fail:`, e.message);
+    }
   }
+  throw new Error(`Image could not be generated.${lastErr ? ` Last: ${String(lastErr.message).slice(0, 120)}` : ''}`);
 }
 
-function imageUrlFrom(data) {
-  const values = [data?.data?.image_url, data?.data?.url, data?.image_url, data?.image, data?.url, data?.result];
-  return values.find((value) => typeof value === 'string' && /^https?:\/\//i.test(value)) || null;
-}
+// ── Command helpers ──────────────────────────────────────────────────────────
 
-async function sendFallbackImage(prompt, sendImage, reply, caption, label) {
-  try {
-    const image = await generateImage(prompt);
-    await sendImage(image, `${caption}\n_(Fallback image service used: ${label} is unavailable.)_`);
-  } catch (e) {
-    await reply(`❌ ${label} aur fallback image service dono fail hue: ${e.message}`);
-  }
-}
-
-// ── Existing Commands (No Aliases) ───────────────────────────────────────────
-cmd({
-    pattern:  'ai',
-    desc:     'Chat with AI',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, reply, usage, command }) => {
-    const prompt = text || quotedText;
-    if (!prompt) return usage(`${command} <sawal>`);
-    await reply(await askPollinations(prompt));
-});
-
-cmd({
-    pattern:  'deepseek',
-    desc:     'Ask DeepSeek AI',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, reply, usage, command }) => {
-    const prompt = text || quotedText;
-    if (!prompt) return usage(`${command} <sawal>`);
-    await reply(await askPollinations(prompt, 'deepseek'));
-});
-
-cmd({
-    pattern:  'gemini',
-    desc:     'Ask Google Gemini',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, reply, usage, command }) => {
-    const prompt = text || quotedText;
-    if (!prompt) return usage(`${command} <sawal>`);
-    await reply(await askGemini(prompt));
-});
-
-cmd({
-    pattern:  'flux',
-    desc:     'Generate an image with AI',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, sendImage, usage }) => {
-    const prompt = text || quotedText;
-    if (!prompt) return usage('flux a lion wearing a crown');
-    await sendImage(await generateImage(prompt), `🎨 *Flux*\n_${prompt}_`);
-});
-
-// ── Omegatech Flux2 (Direct Image) & SDXL ────────────────────────────────────
-cmd({
-    pattern:  'flux2',
-    desc:     'Generate direct image via Omegatech Flux',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, sendImage, reply, usage, command }) => {
-    const prompt = text || quotedText;
-    if (!prompt) return usage(`${command} <prompt>`);
-    try {
-        const res = await axios.get('https://api.omegatech.app/api/ai/flux', {
-            params: { prompt },
-            timeout: 90000,
-            responseType: 'arraybuffer'
-        });
-        const cType = String(res.headers['content-type'] || '');
-        if (cType.startsWith('image/')) {
-            await sendImage(Buffer.from(res.data), `🎨 *Flux 2*\n_${prompt}_`);
-        } else {
-            const json = JSON.parse(Buffer.from(res.data).toString('utf8'));
-            if (json?.success === false) throw new Error(json.error || 'Image service error');
-            const imgUrl = imageUrlFrom(json);
-            if (!imgUrl) throw new Error('Image nahi mili');
-            await sendImage(imgUrl, `🎨 *Flux 2*\n_${prompt}_`);
-        }
-    } catch (e) {
-        await sendFallbackImage(prompt, sendImage, reply, `🎨 *Flux 2*\n_${prompt}_`, 'Flux 2');
-    }
-});
-
-cmd({
-    pattern:  'sdxl',
-    desc:     'Generate image via Omegatech SDXL',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, sendImage, reply, usage, command }) => {
-    const prompt = text || quotedText;
-    if (!prompt) return usage(`${command} <prompt>`);
-    try {
-        const res = await axios.get('https://api.omegatech.app/api/ai/sdxl', {
-            params: { action: 'generate', prompt },
-            timeout: 90000,
-            responseType: 'arraybuffer'
-        });
-        const cType = String(res.headers['content-type'] || '');
-        if (cType.startsWith('image/')) {
-            await sendImage(Buffer.from(res.data), `🎨 *SDXL*\n_${prompt}_`);
-        } else {
-            const json = JSON.parse(Buffer.from(res.data).toString('utf8'));
-            if (json?.success === false) throw new Error(json.error || 'Image service error');
-            const imgUrl = imageUrlFrom(json);
-            if (!imgUrl) throw new Error('Image nahi mili');
-            await sendImage(imgUrl, `🎨 *SDXL*\n_${prompt}_`);
-        }
-    } catch (e) {
-        await sendFallbackImage(prompt, sendImage, reply, `🎨 *SDXL*\n_${prompt}_`, 'SDXL');
-    }
-});
-
-// ── Omegatech Aiflux Image Generator ─────────────────────────────────────────
-cmd({
-    pattern:  'aiflux',
-    desc:     'Generate HD upscaled image via Omegatech Aiflux',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, sendImage, reply, usage, command }) => {
-    const prompt = text || quotedText;
-    if (!prompt) return usage(`${command} <prompt>`);
-    try {
-        const { data } = await axios.get('https://api.omegatech.app/api/ai/Aiflux', {
-            params: {
-                action: 'gen_image',
-                prompt: prompt,
-                mode: 'quality',
-                aspectRatio: '1:1',
-                enhance: true,
-                type: 'upscale',
-                scaleFactor: 4,
-                outputFormat: 'png',
-                wait: true,
-                engine: 'image'
-            },
-            timeout: 120000
-        });
-        if (data?.success === false) throw new Error(data?.error || 'Image service error');
-        const imgUrl = imageUrlFrom(data);
-        if (!imgUrl) throw new Error('Image URL nahi mila');
-        await sendImage(imgUrl, `🎨 *AI Flux*\n_${prompt}_`);
-    } catch (e) {
-        await sendFallbackImage(prompt, sendImage, reply, `🎨 *AI Flux*\n_${prompt}_`, 'Aiflux');
-    }
-});
-
-// ── Omegatech AI Upscale / Enhance ───────────────────────────────────────────
-cmd({
-    pattern:  'aiupscale',
-    desc:     'Upscale image via Omegatech AI',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, sendImage, reply, usage, command }) => {
-    const input = text || quotedText || '';
-    const urlMatch = input.match(/https?:\/\/[^\s]+/i);
-    const imageUrl = urlMatch ? urlMatch[0] : null;
-    if (!imageUrl) return usage(`${command} <image_url>`);
-
-    const prompt = input.replace(imageUrl, '').trim() || 'enhance quality';
-    try {
-        const res = await axios.get('https://api.omegatech.app/api/ai/Ai', {
-            params: {
-                action: 'enhance',
-                prompt,
-                image: imageUrl,
-                tool: 'upscale'
-            },
-            timeout: 90000,
-            responseType: 'arraybuffer'
-        });
-        const cType = String(res.headers['content-type'] || '');
-        if (cType.startsWith('image/')) {
-            await sendImage(Buffer.from(res.data), '✨ *AI Upscaled*');
-        } else {
-            const json = JSON.parse(Buffer.from(res.data).toString('utf8'));
-            if (json?.success === false) throw new Error(json.error || 'Server error');
-            const outUrl = json?.data?.image_url || json?.image_url || json?.url || json?.result;
-            if (!outUrl) throw new Error('Upscaled image nahi mili');
-            await sendImage(outUrl, '✨ *AI Upscaled*');
-        }
-    } catch (e) {
-        await reply(`❌ AI Upscale Error: ${e.message}`);
-    }
-});
-
-// ── GPT-3.5 (BJ Devs) ────────────────────────────────────────────────────────
-cmd({
-    pattern:  'gpt35',
-    desc:     'Ask GPT-3.5 AI',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, reply, usage, command }) => {
-    const prompt = text || quotedText;
-    if (!prompt) return usage(`${command} <sawal>`);
-    try {
-        const { data } = await axios.get('https://gpt-3-5.apis-bj-devs.workers.dev/', {
-            params: { prompt },
-            timeout: 60000
-        });
-        const out = typeof data === 'string' ? data : (data?.reply || data?.response || data?.result || data?.answer || data?.message || JSON.stringify(data));
-        await reply(String(out).trim());
-    } catch (e) {
-        await reply(`❌ GPT-3.5 Error: ${e.message}`);
-    }
-});
-
-// ── Image Enhance (BJ Devs) ──────────────────────────────────────────────────
-cmd({
-    pattern:  'enhance',
-    desc:     'Enhance image quality via URL or quoted image',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, sendImage, reply, usage, command }) => {
-    const input = text || quotedText || '';
-    const urlMatch = input.match(/https?:\/\/[^\s]+/i);
-    const imageUrl = urlMatch ? urlMatch[0] : null;
-
-    if (!imageUrl) {
-        return usage(`${command} <image_url> (ya image link ko reply karein)`);
-    }
-
-    try {
-        const apiUrl = `https://image-enhance.apis-bj-devs.workers.dev/?imageurl=${encodeURIComponent(imageUrl)}`;
-        const res = await axios.get(apiUrl, { timeout: 90000, responseType: 'arraybuffer' });
-        const contentType = String(res.headers['content-type'] || '');
-
-        if (contentType.startsWith('image/')) {
-            await sendImage(Buffer.from(res.data), '✨ *Image Enhanced*');
-        } else {
-            const json = JSON.parse(Buffer.from(res.data).toString('utf8'));
-            const outUrl = json?.url || json?.image || json?.image_url || json?.result || json?.data?.url;
-            if (!outUrl) throw new Error('Enhanced image nahi mili');
-            await sendImage(outUrl, '✨ *Image Enhanced*');
-        }
-    } catch (e) {
-        await reply(`❌ Enhance Error: ${e.message}`);
-    }
-});
-
-// ── Nation Info (BJ Devs) ────────────────────────────────────────────────────
-cmd({
-    pattern:  'nationinfo',
-    desc:     'Get detailed country/nation information',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, reply, usage, command }) => {
-    const name = text || quotedText;
-    if (!name) return usage(`${command} Pakistan`);
-    try {
-        const { data } = await axios.get('https://nation-info.apis-bj-devs.workers.dev/', {
-            params: { name },
-            timeout: 45000
-        });
-        if (typeof data === 'string') return await reply(data.trim());
-        const info = data?.data || data?.result || data;
-        if (typeof info === 'object') {
-            const formatted = Object.entries(info)
-                .filter(([, v]) => v !== null && v !== undefined && typeof v !== 'object')
-                .map(([k, v]) => `*${k.toUpperCase()}:* ${v}`)
-                .join('\n');
-            await reply(formatted || JSON.stringify(info, null, 2));
-        } else {
-            await reply(String(info));
-        }
-    } catch (e) {
-        await reply(`❌ Nation Info Error: ${e.message}`);
-    }
-});
-
-// ── Bing Search Images (BJ Devs - Sends All Images Directly) ─────────────────
-cmd({
-    pattern:  'bingsearch',
-    desc:     'Search and send images from Bing',
-    category: 'ai',
-    filename: __filename,
-}, async (conn, mek, m, { text, quotedText, sendImage, reply, usage, command }) => {
-    const query = text || quotedText;
-    if (!query) return usage(`${command} cats`);
-    try {
-        const { data } = await axios.get('https://bing-search.apis-bj-devs.workers.dev/', {
-            params: { search: query, limit: 2 },
-            timeout: 45000
-        });
-
-        const groups = data?.result?.groups || [];
-        const allImages = [];
-        for (const grp of groups) {
-            if (Array.isArray(grp.images)) {
-                for (const rawUrl of grp.images) {
-                    if (rawUrl) allImages.push(String(rawUrl).replace(/&amp;/g, '&'));
-                }
-            }
-        }
-
-        if (allImages.length === 0) {
-            return await reply(`❌ "${query}" ke liye koi image nahi mili.`);
-        }
-
-        for (let i = 0; i < allImages.length; i++) {
-            try {
-                await sendImage(allImages[i], `🔍 *Bing Image (${i + 1}/${allImages.length})*\n_${query}_`);
-            } catch (_) {
-                // Agar koi aik broken link ho to skip karke baki send karta rahe
-            }
-        }
-    } catch (e) {
-        await reply(`❌ Bing Search Error: ${e.message}`);
-    }
-});
-
-// ── Omegatech Text AI Models (28 Text Models - No Aliases) ───────────────────
-const OMEGATECH_MODELS = [
-  { pattern: 'apertus',        id: 'apertus' },
-  { pattern: 'claude',         id: 'claude' },
-  { pattern: 'copilot',        id: 'copilot' },
-  { pattern: 'gemini2',        id: 'gemini' },
-  { pattern: 'gpt',            id: 'gpt' },
-  { pattern: 'jeeves',         id: 'jeeves' },
-  { pattern: 'krishna',        id: 'krishna' },
-  { pattern: 'mistral',        id: 'mistral' },
-  { pattern: 'overchat',       id: 'overchat' },
-  { pattern: 'quillbot',       id: 'quillbot' },
-  { pattern: 'turboseek',      id: 'turboseek' },
-  { pattern: 'chatgpt_auto',   id: 'chatgpt_auto' },
-  { pattern: 'chatgpt_5_5',    id: 'chatgpt_5_5' },
-  { pattern: 'chatgpt_5_3',    id: 'chatgpt_5_3' },
-  { pattern: 'chatgpt_5_mini', id: 'chatgpt_5_mini' },
-  { pattern: 'chatgpt_5_3_mini', id: 'chatgpt_5_3_mini' },
-  { pattern: 'gpt35_2',        id: 'gpt35' },
-  { pattern: 'gpt4',           id: 'gpt4' },
-  { pattern: 'gpt4o',          id: 'gpt4o' },
-  { pattern: 'gpt4o_mini',     id: 'gpt4o_mini' },
-  { pattern: 'claudesonnet',   id: 'claudesonnet' },
-  { pattern: 'geminipro',      id: 'geminipro' },
-  { pattern: 'llama31',        id: 'llama31' },
-  { pattern: 'llama33',        id: 'llama33' },
-  { pattern: 'qwen',           id: 'qwen' },
-  { pattern: 'qwencoder',      id: 'qwencoder' },
-  { pattern: 'deepseek2',      id: 'deepseek' },
-  { pattern: 'deepseek_r1',    id: 'deepseek_r1' }
-];
-
-for (const oCfg of OMEGATECH_MODELS) {
-  cmd({
-      pattern:  oCfg.pattern,
-      desc:     `Ask ${oCfg.pattern} AI`,
-      category: 'ai',
-      filename: __filename,
-  }, async (conn, mek, m, { text, quotedText, reply, usage, command }) => {
+function textCmd(pattern, desc, chain) {
+  cmd({ pattern, desc, category: 'ai', filename: __filename },
+    async (conn, mek, m, { text, quotedText, reply, usage, command }) => {
       const prompt = text || quotedText;
-      if (!prompt) return usage(`${command} <sawal>`);
+      if (!prompt) return usage(`${command} <question>`);
       try {
-          const out = await askModelWithFallback(() => askOmegatechText(oCfg.id, prompt), prompt, oCfg.pattern);
-          await reply(out);
+        await reply(await runTextChain(chain, prompt));
       } catch (e) {
-          await reply(`❌ ${oCfg.pattern} aur fallback AI dono fail hue: ${e.message}`);
+        await reply(`❌ ${e.message}`);
       }
-  });
+    });
 }
 
-// ── LuxuryStudioWeb AI Models (27 Models - Exact Names, No Aliases) ──────────
-const LUXURY_MODELS = [
-  { pattern: 'mistrallarge3',       name: 'Mistral Large 3',       endpoint: 'https://luxurystudioweb.com/ai/api/mistralai/mistral-large-2512' },
-  { pattern: 'mistralmedium35',     name: 'Mistral Medium 3.5',    endpoint: 'https://luxurystudioweb.com/ai/api/mistralai/mistral-medium-3.5' },
-  { pattern: 'mistralsmall4',       name: 'Mistral Small 4',       endpoint: 'https://luxurystudioweb.com/ai/api/mistralai/mistral-small-2603' },
-  { pattern: 'codestral',           name: 'Codestral',             endpoint: 'https://luxurystudioweb.com/ai/api/mistralai/codestral-2508' },
-  { pattern: 'devstral2',           name: 'Devstral 2',            endpoint: 'https://luxurystudioweb.com/ai/api/mistralai/devstral-medium' },
-  { pattern: 'ministral314b',       name: 'Ministral 3 14B',       endpoint: 'https://luxurystudioweb.com/ai/api/mistralai/ministral-14b' },
-  { pattern: 'ministral38b',        name: 'Ministral 3 8B',        endpoint: 'https://luxurystudioweb.com/ai/api/mistralai/ministral-8b' },
-  { pattern: 'ministral33b',        name: 'Ministral 3 3B',        endpoint: 'https://luxurystudioweb.com/ai/api/mistralai/ministral-3b' },
-  { pattern: 'bigpickle',           name: 'Big Pickle (Free)',     endpoint: 'https://luxurystudioweb.com/ai/api/stealth/big-pickle' },
-  { pattern: 'sensenova68flashlite',name: 'SenseNova 6.8 Flash-Lite', endpoint: 'https://luxurystudioweb.com/ai/api/sensenova/sensenova-6.8-flash-lite' },
-  { pattern: 'sensenovau15lite',    name: 'SenseNova U1.5 Lite',   endpoint: 'https://luxurystudioweb.com/ai/api/sensenova/sensenova-u1.5-lite' },
-  { pattern: 'commandaplus',        name: 'Command A+',            endpoint: 'https://luxurystudioweb.com/ai/api/cohere/command-a-plus' },
-  { pattern: 'northminicode',       name: 'North Mini Code',       endpoint: 'https://luxurystudioweb.com/ai/api/cohere/north-mini-code' },
-  { pattern: 'commandareasoning',   name: 'Command A Reasoning',   endpoint: 'https://luxurystudioweb.com/ai/api/cohere/command-a-reasoning' },
-  { pattern: 'commandavision',      name: 'Command A Vision',      endpoint: 'https://luxurystudioweb.com/ai/api/cohere/command-a-vision' },
-  { pattern: 'commanda',            name: 'Command A',             endpoint: 'https://luxurystudioweb.com/ai/api/cohere/command-a' },
-  { pattern: 'commandatranslate',   name: 'Command A Translate',   endpoint: 'https://luxurystudioweb.com/ai/api/cohere/command-a-translate' },
-  { pattern: 'northsmalltranslate', name: 'North Small Translate', endpoint: 'https://luxurystudioweb.com/ai/api/cohere/north-small-translate' },
-  { pattern: 'commandrplus',        name: 'Command R+ (08-2024)',  endpoint: 'https://luxurystudioweb.com/ai/api/cohere/command-r-plus-08-2024' },
-  { pattern: 'commandr',            name: 'Command R (08-2024)',   endpoint: 'https://luxurystudioweb.com/ai/api/cohere/command-r-08-2024' },
-  { pattern: 'commandr7b',          name: 'Command R7B (12-2024)', endpoint: 'https://luxurystudioweb.com/ai/api/cohere/command-r7b-12-2024' },
-  { pattern: 'ayaexpanse32b',       name: 'Aya Expanse 32B',       endpoint: 'https://luxurystudioweb.com/ai/api/cohere/aya-expanse-32b' },
-  { pattern: 'ayavision32b',        name: 'Aya Vision 32B',        endpoint: 'https://luxurystudioweb.com/ai/api/cohere/aya-vision-32b' },
-  { pattern: 'tinyayaglobal',       name: 'Tiny Aya Global',       endpoint: 'https://luxurystudioweb.com/ai/api/cohere/tiny-aya-global' },
-  { pattern: 'tinyayaearth',        name: 'Tiny Aya Earth',        endpoint: 'https://luxurystudioweb.com/ai/api/cohere/tiny-aya-earth' },
-  { pattern: 'tinyayafire',         name: 'Tiny Aya Fire',         endpoint: 'https://luxurystudioweb.com/ai/api/cohere/tiny-aya-fire' },
-  { pattern: 'tinyayawater',        name: 'Tiny Aya Water',        endpoint: 'https://luxurystudioweb.com/ai/api/cohere/tiny-aya-water' }
-];
-
-for (const mCfg of LUXURY_MODELS) {
-  cmd({
-      pattern:  mCfg.pattern,
-      desc:     `Ask ${mCfg.name} AI`,
-      category: 'ai',
-      filename: __filename,
-  }, async (conn, mek, m, { text, quotedText, reply, usage, command }) => {
+function imageCmd(pattern, desc, chain) {
+  cmd({ pattern, desc, category: 'ai', filename: __filename },
+    async (conn, mek, m, { text, quotedText, sendImage, reply, usage, command }) => {
       const prompt = text || quotedText;
-      if (!prompt) return usage(`${command} <sawal>`);
+      if (!prompt) return usage(`${command} <prompt>`);
       try {
-          const out = await askModelWithFallback(() => askLuxuryAI(mCfg.endpoint, prompt), prompt, mCfg.name);
-          await reply(out);
+        const buf = await runImageChain(chain, prompt);
+        await sendImage(buf, `🎨 *${pattern}*\n_${prompt}_`);
       } catch (e) {
-          await reply(`❌ ${mCfg.name} aur fallback AI dono fail hue: ${e.message}`);
+        await reply(`❌ ${e.message}`);
       }
-  });
+    });
 }
+
+// ── TEXT COMMANDS (category: ai, no aliases) ────────────────────────────────
+// .ai — general chat
+textCmd('ai', 'Chat with AI', [TEXT.pollinations, TEXT.minatoChat]);
+// GPT — Minato, Pollinations, Prexzy (numbered, alag providers)
+textCmd('gpt', 'Ask GPT (Minato)', [TEXT.minatoGpt, TEXT.pollinations]);
+textCmd('gpt2', 'Ask GPT (Pollinations)', [TEXT.pollinations, TEXT.minatoGpt]);
+textCmd('gpt3', 'Ask GPT (Prexzy AskGPT5)', [TEXT.prexzyAskGpt5, TEXT.minatoGpt]);
+textCmd('gpt4', 'Ask GPT-4o mini (Prexzy AI Writer)', [TEXT.prexzyAiWriter, TEXT.minatoGpt]);
+// Gemini — Minato, Prexzy
+textCmd('gemini', 'Ask Gemini (Minato)', [TEXT.minatoGemini, TEXT.prexzyGemini]);
+textCmd('gemini2', 'Ask Gemini (Prexzy)', [TEXT.prexzyGemini, TEXT.minatoGemini]);
+// DeepSeek — Omega (maybe), Prexzy (limited)
+textCmd('deepseek', 'Ask DeepSeek (Omega)', [TEXT.omegaDeepseek, TEXT.minatoChat]);
+textCmd('deepseek2', 'Ask DeepSeek V4 Flash (Prexzy)', [TEXT.prexzyDeepseek, TEXT.minatoChat]);
+textCmd('deepseek3', 'Ask DeepSeek V4.1 Flash (Prexzy)', [TEXT.prexzyDeepseek2, TEXT.minatoChat]);
+// Mistral + Command A
+textCmd('mistral', 'Ask Mistral (Minato)', [TEXT.minatoMistral, TEXT.minatoChat]);
+textCmd('commanda', 'Ask Command A (Luxury)', [TEXT.luxuryCommandA, TEXT.minatoChat]);
+
+// ── IMAGE COMMANDS (category: ai, no aliases) ───────────────────────────────
+imageCmd('flux', 'Generate an image with AI (Pollinations Flux)', [IMAGE.pollinations, IMAGE.omegaFlux]);
+imageCmd('flux2', 'Generate an image with AI (Omega Flux)', [IMAGE.omegaFlux, IMAGE.pollinations]);
+imageCmd('genimage', 'Generate an image (Prexzy GenImage)', [IMAGE.prexzyGenImage, IMAGE.pollinations]);
+imageCmd('img', 'Generate an image (Prexzy ChatPro)', [IMAGE.prexzyChatPro, IMAGE.pollinations]);
+
+module.exports = { extractText, isImageBuffer, stringToImageBuffer, findImageUrl, TEXT, IMAGE, runTextChain, runImageChain };
