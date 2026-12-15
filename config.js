@@ -111,7 +111,7 @@ const config = {
     ownerNumber:  normNum(process.env.OWNER_NUMBER) || '923363272354',          // .setownernumber (sirf dikhane ke liye)
     botImage:     '',                                                        // .bot image (reply to image) — user ki apni image (base64), khaali ho to default bot.png
     prefix:       env('PREFIX',       '.'),                                     // .setprefix  (. , * / - ! # $ …)
-    mode:         env('WORK_TYPE',    'public').toLowerCase() === 'private' ? 'private' : 'public',   // .mode public|private
+    mode:         env('WORK_TYPE',    'private').toLowerCase() === 'private' ? 'private' : 'public',   // .mode public|private — default PRIVATE (2026-12-15): naya bot private hi rahe, public sirf owner khud kare
 
     // ── AI chatbot (plugins/chatbot.js) ──
     chatbot:      false,                                                        // .chatbot on|off

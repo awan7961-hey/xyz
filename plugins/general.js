@@ -220,7 +220,7 @@ cmd({
     const botName = String(config?.botName || 'AWAN-MD').trim();
     const prefix = String(config?.prefix || '.').trim();
     const ownerName = String(config?.ownerName || 'Owner').trim();
-    const mode = typeof db?.get === 'function' ? db.get('mode') : (config?.mode || 'public');
+    const mode = typeof db?.get === 'function' ? db.get('mode') : (config?.mode || 'private');
     const footer = String(config?.footer || '').trim();
 
     const startMs = getStartTimestamp();

@@ -44,7 +44,7 @@ const cfg   = require('./config');
 const database = require('./lib/supabase').database;
 const { profile } = require('./lib/settings');
 const media    = require('./lib/downloader').media;
-const { getGroupInfo } = require('./lib/groupsettings');
+const { getGroupInfo, groupSettings } = require('./lib/groupsettings');
 const { digits, extractText, getContext, quotedText, findMedia, getSenderNumber, resolveNumber } = require('./lib/functions');
 // ─── lib/replySession.js (merged) ───
 const replySession = (() => {
@@ -407,6 +407,26 @@ function enhance(sock, msg, ctxBits) {
 // Ek command ek hi baar: redelivery par dobara nahi chalegi (RAM, aakhri 5000)
 const seenCommands = new Set();
 
+// ─── GC allow / mode gate — pure decision (plugins/gcbot.js ke commands ke liye)
+//   gcBotAllow: true / false / undefined (undefined = allow — default ON, taake
+//     pehle se chalte groups achanak band na ho jayein)
+//   gcBotMode: 'public' | 'private' | undefined (undefined = global mode lagu)
+//   globalMode: 'public' | 'private'
+//   true = reply do, false = chup raho. Order: (a) DEV hamesha allowed —
+//   isDev isMod me aa jata hai; (b) group me restrict ON (gcBotAllow === false)
+//   → bot bilkul nahi chalta (sirf DEV); (c) group gcBotMode set ho to wahi
+//   lagu: public → sab, private → sirf owner/sudo; (d) warna global mode:
+//   private me sirf owner/sudo. (Test: test-gcbot-mode-2026-12-15.js — is
+//   function ko source se extract karke check karta hai.)
+function gcGate({ isDev, isMod, isGroup, gcBotAllow, gcBotMode, globalMode }) {
+  if (isDev) return true;                                    // (a) DEV hamesha allowed
+  if (isGroup && gcBotAllow === false) return false;          // (b) restrict ON → bot band
+  if (isGroup && gcBotMode === 'public') return true;         // (c) group public → sab
+  if (isGroup && gcBotMode === 'private') return !!isMod;     // (c) group private → sirf owner/sudo
+  if (globalMode === 'private') return !!isMod;               // (d) global private → sirf owner/sudo
+  return true;                                                // global public → sab
+}
+
 async function handleMessage(sock, msg) {
   const body   = extractText(msg).trim();
   const db     = database.scope(sock.sessionId);            // is user ki apni settings
@@ -455,8 +475,15 @@ async function handleMessage(sock, msg) {
     return;
   }
 
-  // ── Mode: private me sirf owner/sudo ───────────────────────────────────────
-  if (db.get('mode') === 'private' && !isMod) return;
+  // ── GC allow + GC mode + global mode ──────────────────────────────────────
+  // (b) restrict ON wale group me bot bilkul nahi chalta (sirf DEV ko reply);
+  // (c) gcBotMode set ho to wahi lagu; (d) warna global mode. gcBotMode set
+  // nahi = global mode — taake pehle se public bots ke groups achanak band
+  // na ho jayein. NOTE: .gcbot off ke baad wapas on sirf DEV kar sakta hai
+  // (is group me owner ko bhi reply nahi milega) — ye jaan kar off karna.
+  let gcAllow = true; let gcMode;
+  if (isGroup) { const gs = groupSettings(db, jid); gcAllow = gs.get('gcBotAllow'); gcMode = gs.get('gcBotMode'); }
+  if (!gcGate({ isDev, isMod, isGroup, gcBotAllow: gcAllow, gcBotMode: gcMode, globalMode: db.get('mode') })) return;
 
   // ── Command parse ──────────────────────────────────────────────────────────
   const withoutPrefix = isCmd ? body.slice(prefix.length).trim() : '';
