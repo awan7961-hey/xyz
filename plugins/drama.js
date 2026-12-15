@@ -1,4 +1,18 @@
-// plugins/drama.js — Drama & Cartoon Search + Downloader (AIO API + Downloader.js)
+// plugins/drama.js — Drama & Cartoon Search + Downloader (ALL-APIS + Minato)
+//
+// API CHANGE 2026-12-15 (user asked): video source is now ALL-APIS
+//   https://all-apis-sigma.vercel.app/api/video?q=<text>|?url=<youtube>
+//   -> { status, result: { title, video, quality: '360p', thumbnail, source } }
+//   FREE, no key. Live-tested 2026-12-15 19:1x PKT: ?q= and ?url= both 200.
+//   BUT the googlevideo URL it returns is IP-LOCKED (HTTP 403, 0 bytes from
+//   any other IP — live-tested twice). So the download tries ALL-APIS first
+//   and falls back to MINATO /api/download/ytmp4 (480p, verified working)
+//   whenever ALL-APIS fails. The old Lodearink /aio source is REMOVED — its
+//   omdown links are IP-locked the same way (403, proven 2026-12-15 18:44).
+// UI is UNCHANGED (same location card, same Video 360p / Document 720p
+// buttons, same document-with-thumbnail send from download.js). If a video
+// is too big for a video message (>64MB) or the video send fails, it is
+// sent as a DOCUMENT instead (user's rule, 2026-12-15).
 
 'use strict';
 
@@ -11,7 +25,10 @@ const { cmd } = require('../cmd');
 const dl = require('../lib/downloader');
 const { proto, generateWAMessageFromContent } = require('wahab-baileys');
 
-const AIO_API_BASE = 'https://api.lodearink.name.ng/aio';
+const ALLAPIS_BASE = 'https://all-apis-sigma.vercel.app/api/video';
+const MINATO_BASE = 'https://minato-api.onrender.com';
+const MINATO_KEY = 'minato'; // public docs default apikey (not a secret)
+const VIDEO_SEND_MAX_BYTES = 64 * 1024 * 1024; // over this -> document
 const UA =
   'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
 
@@ -114,120 +131,68 @@ async function getThumbnail(urlOrId) {
   return Buffer.alloc(0);
 }
 
-function buildApiRequestHeaders(payload) {
-  const headers = {
-    'User-Agent': UA,
-    Accept: '*/*',
-  };
-  if (payload?.referer && /^https?:\/\//i.test(payload.referer)) {
-    headers.Referer = payload.referer;
-  }
-  return headers;
+function isMp4(buf) {
+  return Buffer.isBuffer(buf) && buf.length > 1024 && buf.slice(4, 8).toString() === 'ftyp';
 }
 
-function pickQualityFormat(payload, targetQuality = '360p') {
-  if (!payload || typeof payload !== 'object') return null;
-
-  const qNum = String(targetQuality).replace(/\D+/g, '') || '360';
-  const pool = [];
-
-  if (Array.isArray(payload.items)) pool.push(...payload.items);
-  if (Array.isArray(payload.formats)) pool.push(...payload.formats);
-  if (Array.isArray(payload.alternatives)) pool.push(...payload.alternatives);
-  if (payload.video?.primary) pool.push(payload.video.primary);
-  if (payload.download?.recommended) pool.push(payload.download.recommended);
-
-  const videoList = pool.filter((item) => {
-    const u = item?.download_url || item?.url;
-    if (!u || typeof u !== 'string' || !/^https?:\/\//i.test(u)) return false;
-    const kind = String(item?.kind || '').toLowerCase();
-    const mime = String(item?.mime_type || '').toLowerCase();
-    const id = String(item?.id || '').toLowerCase();
-    return (
-      kind === 'video' ||
-      mime.startsWith('video/') ||
-      id.startsWith('yt_') ||
-      /\.mp4(\?|$)/i.test(u)
-    );
-  });
-
-  if (!videoList.length) return null;
-
-  const exactMatch = videoList.find((item) => {
-    const q = String(item?.quality || '').toLowerCase();
-    const resLabel = String(item?.resolution?.label || '').toLowerCase();
-    const label = String(item?.label || '').toLowerCase();
-    return (
-      q === `${qNum}p` ||
-      resLabel === `${qNum}p` ||
-      new RegExp(`\\b${qNum}p\\b`, 'i').test(label)
-    );
-  });
-
-  if (exactMatch) {
-    return {
-      url: exactMatch.download_url || exactMatch.url,
-      title:
-        payload?.content?.title ||
-        payload?.attribution?.title ||
-        payload?.title ||
-        'AWAN_MD_Media',
-      quality: exactMatch.quality || `${qNum}p`,
-      ext: exactMatch.ext || 'mp4',
-      headers: buildApiRequestHeaders(payload),
-    };
-  }
-
-  // Fallback to mp4 format if exact quality not available
-  const mp4Fallback =
-    videoList.find((item) => String(item?.ext || '').toLowerCase() === 'mp4') || videoList[0];
-
-  return {
-    url: mp4Fallback.download_url || mp4Fallback.url,
-    title:
-      payload?.content?.title ||
-      payload?.attribution?.title ||
-      payload?.title ||
-      'AWAN_MD_Media',
-    quality: mp4Fallback.quality || `${qNum}p`,
-    ext: mp4Fallback.ext || 'mp4',
-    headers: buildApiRequestHeaders(payload),
-  };
-}
-
-async function fetchAioVideo(youtubeUrl, targetQuality = '360p') {
-  const apiUrl = `${AIO_API_BASE}?url=${encodeURIComponent(youtubeUrl)}`;
-  const res = await axios.get(apiUrl, {
+// ALL-APIS video: ?url=<youtube> -> { status, result: { title, video, quality, thumbnail, source } }
+// Also accepts ?q=<text> for search, but drama/cartoon always pass a YouTube URL
+// (yt-search already resolved the query to a video).
+async function fetchAllApisVideo(youtubeUrl) {
+  const { data } = await axios.get(ALLAPIS_BASE, {
+    params: { url: youtubeUrl },
     timeout: 30000,
-    headers: {
-      'User-Agent': UA,
-      Accept: 'application/json, text/plain, */*',
-    },
+    headers: { 'User-Agent': UA, Accept: 'application/json' },
   });
-
-  const data = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
-  if (!data || data.status === 'error' || data.ok === false) {
-    throw new Error(data?.error || data?.message || 'AIO API ne video link nahi diya.');
+  const res = data?.result || data;
+  if (!data || data.status === false || !res?.video) {
+    throw new Error(data?.message || data?.error || 'ALL-APIS ne video link nahi diya.');
   }
-
-  const picked = pickQualityFormat(data, targetQuality);
-  if (!picked?.url) {
-    throw new Error(`AIO API se ${targetQuality} video link nahi mila.`);
-  }
-
-  const thumbItem =
-    (Array.isArray(data.images) &&
-      data.images.find((img) => img?.role === 'thumbnail' || img?.role === 'image')) ||
-    null;
-
   return {
-    ...picked,
-    thumbUrl:
-      thumbItem?.url ||
-      thumbItem?.thumbnail_url ||
-      data?.thumbnail?.url ||
-      '',
+    url: res.video,
+    title: res.title || 'AWAN_MD_Media',
+    quality: res.quality || '360p',
+    ext: 'mp4',
+    thumbUrl: res.thumbnail || '',
+    via: 'ALL-APIS',
   };
+}
+
+// Minato fallback: /api/download/ytmp4 -> { success, result: { download } } (480p MP4, verified working).
+async function fetchMinatoVideo(youtubeUrl) {
+  const { data } = await axios.get(`${MINATO_BASE}/api/download/ytmp4`, {
+    params: { apikey: MINATO_KEY, url: youtubeUrl },
+    timeout: 60000,
+    headers: { 'User-Agent': UA, Accept: 'application/json' },
+  });
+  if (data && data.success === false) {
+    throw new Error((data.result && data.result.error) || data.error || data.message || 'Minato request failed');
+  }
+  const res = data && data.result !== undefined ? data.result : data;
+  const url = res?.download || res?.url;
+  if (!url || !/^https?:\/\//i.test(url)) {
+    throw new Error('Minato se video link nahi mila.');
+  }
+  return { url, title: res.title || 'AWAN_MD_Media', quality: '480p', ext: 'mp4', thumbUrl: res.thumbnail || '', via: 'Minato' };
+}
+
+// Download with fallback: ALL-APIS first, Minato when it fails (403/IP-lock).
+// Returns { media, buffer } where media carries the real quality + source.
+async function downloadVideoWithFallback(youtubeUrl) {
+  let lastErr = null;
+  try {
+    const media = await fetchAllApisVideo(youtubeUrl);
+    const buf = await dl.fetchBuffer(media.url, { maxBytes: dl.MAX_FILE, headers: { 'User-Agent': UA, Accept: '*/*' } });
+    if (!isMp4(buf)) throw new Error('ALL-APIS link se video nahi mili (IP-locked link).');
+    return { media, buffer: buf };
+  } catch (e) {
+    lastErr = e;
+    console.error('[drama] ALL-APIS fail, Minato fallback:', e.message);
+  }
+  const media = await fetchMinatoVideo(youtubeUrl);
+  const buf = await dl.fetchBuffer(media.url, { maxBytes: dl.MAX_FILE, headers: { 'User-Agent': UA, Accept: '*/*' } });
+  if (!isMp4(buf)) throw new Error(`Minato se bhi video nahi mili. (${lastErr?.message || ''})`);
+  return { media, buffer: buf };
 }
 
 async function searchYouTubeFirst(searchQuery, kind, labelPrefix) {
@@ -336,11 +301,38 @@ async function writeBufferTemp(buf, ext = 'mp4') {
   return tempFile;
 }
 
+async function sendAsDocument(ctx, mediaBuffer, title, caption, ext, jpegThumbnail, thumbUrl) {
+  const tempFile = await writeBufferTemp(mediaBuffer, ext || 'mp4');
+  try {
+    await dl.sendMediaSmart(ctx, mediaBuffer, {
+      kind: 'document',
+      title,
+      caption,
+      forceDoc: true,
+      jpegThumbnail,
+      thumbUrl,
+    });
+  } catch {
+    await ctx.sock.sendMessage(
+      ctx.jid,
+      {
+        document: { url: tempFile },
+        mimetype: 'video/mp4',
+        fileName: `${dl.safeName(title)}.mp4`,
+        caption,
+        ...(jpegThumbnail?.length ? { jpegThumbnail } : {}),
+      },
+      { quoted: ctx.msg }
+    );
+  } finally {
+    await fs.promises.unlink(tempFile).catch(() => {});
+  }
+}
+
 async function sendChosenFormat(ctx, mode, youtubeUrl) {
   const isDocMode = mode === 'doc' || mode === 'document';
-  const targetQuality = isDocMode ? '720p' : '360p';
 
-  const apiMedia = await fetchAioVideo(youtubeUrl, targetQuality);
+  const { media: apiMedia, buffer: mediaBuffer } = await downloadVideoWithFallback(youtubeUrl);
   const id = youtubeId(youtubeUrl);
 
   let jpegThumbnail;
@@ -351,44 +343,16 @@ async function sendChosenFormat(ctx, mode, youtubeUrl) {
   const thumbUrl =
     apiMedia.thumbUrl || (id ? `https://i.ytimg.com/vi/${id}/maxresdefault.jpg` : '');
 
-  const mediaBuffer = await dl.fetchBuffer(apiMedia.url, {
-    maxBytes: dl.MAX_FILE,
-    headers: apiMedia.headers,
-  });
-
   const title = clean(apiMedia.title, 100);
-  const caption = `🎬 *${title}*\n🎞️ Quality: *${apiMedia.quality}*\n\n> POWERED BY AWAN MD`;
+  const caption = `🎬 *${title}*\n🎞️ Quality: *${apiMedia.quality}* (${apiMedia.via})\n\n> POWERED BY AWAN MD`;
 
-  if (isDocMode) {
-    const tempFile = await writeBufferTemp(mediaBuffer, apiMedia.ext || 'mp4');
-    try {
-      await dl.sendMediaSmart(ctx, mediaBuffer, {
-        kind: 'document',
-        title,
-        caption,
-        forceDoc: true,
-        jpegThumbnail,
-        thumbUrl,
-      });
-    } catch {
-      await ctx.sock.sendMessage(
-        ctx.jid,
-        {
-          document: { url: tempFile },
-          mimetype: 'video/mp4',
-          fileName: `${dl.safeName(title)}.mp4`,
-          caption,
-          ...(jpegThumbnail?.length ? { jpegThumbnail } : {}),
-        },
-        { quoted: ctx.msg }
-      );
-    } finally {
-      await fs.promises.unlink(tempFile).catch(() => {});
-    }
+  // Document mode, or video too big for a video message -> document with thumbnail.
+  if (isDocMode || mediaBuffer.length > VIDEO_SEND_MAX_BYTES) {
+    await sendAsDocument(ctx, mediaBuffer, title, caption, apiMedia.ext || 'mp4', jpegThumbnail, thumbUrl);
     return;
   }
 
-  // Video (360p) mode
+  // Video mode: try video first; if it cannot be sent as video, send as document.
   try {
     await dl.sendVideoSmart(ctx, mediaBuffer, {
       title,
@@ -396,14 +360,9 @@ async function sendChosenFormat(ctx, mode, youtubeUrl) {
       jpegThumbnail,
       thumbUrl,
     });
-  } catch {
-    await dl.sendMediaSmart(ctx, mediaBuffer, {
-      kind: 'video',
-      title,
-      caption,
-      jpegThumbnail,
-      thumbUrl,
-    });
+  } catch (e) {
+    console.error('[drama] video send fail, document fallback:', e.message);
+    await sendAsDocument(ctx, mediaBuffer, title, caption, apiMedia.ext || 'mp4', jpegThumbnail, thumbUrl);
   }
 }
 
