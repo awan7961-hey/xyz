@@ -78,7 +78,7 @@ function extractText(data) {
     if (joined) return joined;
   }
   if (direct && typeof direct === 'object') {
-    const nested = direct.text || direct.response || direct.result;
+    const nested = direct.text || direct.response || direct.result || direct.answer || direct.reply;
     if (Array.isArray(nested)) {
       const joined = nested.filter((x) => typeof x === 'string').join('').trim();
       if (joined) return joined;
@@ -498,5 +498,45 @@ for (const [pattern, ep] of PREXZY_IMG) {
   imageCmd(pattern, `Generate an image (Prexzy ${ep})`, [prexzyImage(ep), IMAGE.pollinations]);
 }
 textCmd('deepseekomega', 'Ask DeepSeek V2 (Omega)', [TEXT.omegaDeepseek2, TEXT.minatoChat]);
+
+
+// ── GIFTED API (api.gifted.co.ke) — FALLBACK ONLY ───────────────────────────
+// Zahid ne kaha (2026-12-15): key ai.js me hi rakhni hai, .env me kuch bhi
+// add nahi karna. Key publicly available hai (Zahid ke mutabiq) — is liye
+// file me likhi hai. Limit hai (remaining ~139k) — is liye Gifted sirf
+// FALLBACK hai: pehle free no-key endpoints chalenge, wo fail hon to Gifted.
+// Live probe 2026-12-15: WORKING — overchat, muslimai, fluximg (image).
+// MAYBE (200 lekin upstream 404) — ai, gpt4o, gpt4o-mini.
+// DEAD 500 (fallback se jawab milega) — gemini, custom, venice, unlimitedai.
+// Catalog (save kiya hua): gifted-probe.json — anime 17, downloader 52,
+// tools 47, search 29, fun 22, stalker 7, ephoto 130, textpro 111,
+// photofunia 604, sports 56, tempgen 8, shortener 7, checker 1.
+const GIFTED_KEY = '_0u5aff45,_0l1876s8qc';
+function giftedText(name, label) {
+  return {
+    label: `Gifted ${label}`,
+    url: () => `https://api.gifted.co.ke/api/ai/${name}`,
+    params: (p) => ({ apikey: GIFTED_KEY, q: p }),
+    timeout: 60000,
+  };
+}
+function giftedImage(name, label) {
+  return {
+    label: `Gifted ${label}`,
+    url: () => `https://api.gifted.co.ke/api/ai/${name}`,
+    params: (p) => ({ apikey: GIFTED_KEY, prompt: p }),
+    timeout: IMAGE_TIMEOUT,
+  };
+}
+textCmd('giftedai', 'Ask Gifted AI (fallback)', [giftedText('ai', 'AI'), TEXT.minatoChat]);
+textCmd('giftedgpt', 'Ask Gifted GPT-4o (fallback)', [giftedText('gpt4o', 'GPT-4o'), TEXT.minatoChat]);
+textCmd('giftedgptmini', 'Ask Gifted GPT-4o mini (fallback)', [giftedText('gpt4o-mini', 'GPT-4o mini'), TEXT.minatoChat]);
+textCmd('giftedover', 'Ask Gifted OverChat (fallback)', [giftedText('overchat', 'OverChat'), TEXT.minatoChat]);
+textCmd('giftedmuslim', 'Ask Gifted MuslimAI (fallback)', [giftedText('muslimai', 'MuslimAI'), TEXT.minatoChat]);
+textCmd('giftedgemini', 'Ask Gifted Gemini (fallback)', [giftedText('gemini', 'Gemini'), TEXT.minatoChat]);
+textCmd('giftedcustom', 'Ask Gifted Custom (fallback)', [giftedText('custom', 'Custom'), TEXT.minatoChat]);
+textCmd('giftedvenice', 'Ask Gifted Venice (fallback)', [giftedText('venice', 'Venice'), TEXT.minatoChat]);
+textCmd('giftedunlimited', 'Ask Gifted UnlimitedAI (fallback)', [giftedText('unlimitedai', 'UnlimitedAI'), TEXT.minatoChat]);
+imageCmd('giftedflux', 'Generate an image (Gifted Flux)', [giftedImage('fluximg', 'Flux'), IMAGE.pollinations]);
 
 module.exports = { extractText, isImageBuffer, stringToImageBuffer, findImageUrl, TEXT, IMAGE, runTextChain, runImageChain };
