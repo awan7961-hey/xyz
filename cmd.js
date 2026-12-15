@@ -544,8 +544,13 @@ async function handleMessage(sock, msg) {
       send:  (content) => sock.sendMessage(jid, content),
       react: (emoji)   => sock.sendMessage(jid, { react: { text: emoji, key: msg.key } }),
       // Media bhejne se pehle format sahi kiya jata hai (lib/media.js): audio → OGG Opus, video → mp4, image → jpeg/png
-      sendImage: async (src, caption = '') => say({ image: await media.prepareImage(src), caption }),
-      sendVideo: async (src, caption = '') => say({ video: await media.prepareVideo(src), caption, mimetype: 'video/mp4' }),
+      // NOTE (2026-12-15): prepareImage/prepareVideo { buffer, mimetype } dete
+      // hain — Baileys image/video me sirf Buffer ya { url } leta hai. Poora
+      // { buffer, mimetype } object bhejne par Baileys getStream me
+      // item.url.toString() par TypeError deta tha, is liye har image send
+      // fail ho raha tha. sendAudio pehle se sahi tha (destructure karta hai).
+      sendImage: async (src, caption = '') => { const { buffer, mimetype } = await media.prepareImage(src); return say({ image: buffer, mimetype, caption }); },
+      sendVideo: async (src, caption = '') => { const { buffer, mimetype } = await media.prepareVideo(src); return say({ video: buffer, mimetype, caption }); },
       sendAudio: async (src, { ptt = false } = {}) => {
         const { buffer, mimetype, seconds } = await media.prepareAudio(src, { ptt });
         return say({ audio: buffer, mimetype, ptt, ...(seconds ? { seconds } : {}) });

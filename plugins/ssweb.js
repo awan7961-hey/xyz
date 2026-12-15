@@ -278,9 +278,9 @@ async function fetchScreenshot(dev, targetHref) {
   // Sab fail — ASAL wajah batao, khaali "nahi liya ja saka" nahi.
   let reason;
   if (rateLimited || isRateLimitError(lastErr?.message)) {
-    reason = 'OmegaTech API ki daily limit khatam ho gayi hai. Kal dobara try karein ya PRO plan lein — Microlink bhi jawab nahi de raha.';
+    reason = 'OmegaTech API daily limit is over. Try again tomorrow or upgrade to PRO — Microlink is not responding either.';
   } else if (isTimeoutError(lastErr)) {
-    reason = 'API ne 2 minute me jawab nahi diya (timeout). Dobara try karein — screenshot aksar doosri dafa mil jata hai.';
+    reason = 'The API did not answer in 2 minutes (timeout). Try again — screenshots often work on the second try.';
   } else {
     reason = `API error: ${String(lastErr?.message || lastErr || 'unknown').slice(0, 150)}`;
   }
@@ -313,37 +313,45 @@ cmd({
 }, async (conn, mek, m, ctx) => {
   const { url, sel } = parseSswebArgs(ctx.text);
   if (!url) {
-    return ctx.usage('ssweb <url> [1|2|3]\n.ssweb example.com\n.ssweb example.com 1 — sirf Mobile\n.ssweb example.com 2 — sirf Tablet\n.ssweb example.com 3 — sirf Desktop');
+    return ctx.usage('ssweb <url> [1|2|3]\n.ssweb example.com\n.ssweb example.com 1 — Mobile only\n.ssweb example.com 2 — Tablet only\n.ssweb example.com 3 — Desktop only');
   }
   const devices = selectDevices(sel);
   const names = devices.map((d) => d.label).join(' + ');
-  await ctx.reply(`📸 Screenshot le raha hoon...\n${names}\n${url}\n_Har screenshot milte hi bhej dunga._`);
+  await ctx.reply(`📸 Taking screenshot...\n${names}\n${url}\n_I'll send each screenshot as soon as it's ready._`);
 
   let sent = 0;
+  let fetched = 0;
+  let lastSendError = '';
   for (const dev of devices) {
     try {
       const result = await fetchScreenshot(dev, url);
       if (!result.ok) {
-        await ctx.reply(`❌ ${dev.label} — nahi mila.\n${result.reason || ''}`.trim());
+        await ctx.reply(`❌ ${dev.label} — failed.\n${result.reason || ''}`.trim());
       } else {
+        fetched++;
         const caption = `📸 *${dev.label} — ${url}*` + (ctx.config?.footer ? `\n\n${ctx.config.footer}` : '');
         try {
           await ctx.sendImage(await shrinkShot(result.buf), caption);
           sent++;
         } catch (e) {
+          lastSendError = String(e?.message || e).slice(0, 150);
           console.error('[ssweb] send fail', dev.key, e.message);
-          await ctx.reply(`❌ ${dev.label} — screenshot mila tha, bhejte waqt masla hua. Dobara try karein.`);
+          await ctx.reply(`❌ ${dev.label} — screenshot was ready, but sending failed: ${lastSendError}`);
         }
       }
     } catch (e) {
       console.error('[ssweb] device error', dev.key, e?.stack || e?.message);
-      await ctx.reply(`❌ ${dev.label} — ghalti hui: ${String(e?.message || e).slice(0, 120)}`);
+      await ctx.reply(`❌ ${dev.label} — error: ${String(e?.message || e).slice(0, 120)}`);
     }
     await sleep(BETWEEN_DEVICES_MS);
   }
 
   if (devices.length > 1 && sent === 0) {
-    await ctx.reply('Teeno devices fail ho gaye — upar wali wajahen dekh lein. Thodi der baad dobara try karein, API aksar doosri dafa jawab de deti hai.');
+    if (fetched > 0) {
+      await ctx.reply(`Screenshots were ready but could not be sent.${lastSendError ? ` Error: ${lastSendError}` : ''}`);
+    } else {
+      await ctx.reply('All devices failed — see the reasons above. Try again in a bit, the API often answers on the second try.');
+    }
   }
 });
 
