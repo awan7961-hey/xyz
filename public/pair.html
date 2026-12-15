@@ -322,7 +322,9 @@ async function getCode() {
       });
       watch(num);
     } else if (state === 'already_connected') {
-      show('✅ PEHLE SE CONNECTED', 'ok');
+      // FIX 2026-12-14 raat: sirf badge nahi — server ka message bhi dikhao
+      // (kis server par connected hai), warna "0 connected" ke saath badge jhooth lagta hai.
+      show('✅ PEHLE SE CONNECTED', 'ok', { help: data.message || '' });
     } else if (state === 'reconnecting') {
       show('RECONNECTING…', 'wait', { help: 'Purana session mila, bot wapas connect ho raha hai.' });
       watch(num);
@@ -365,7 +367,7 @@ function pollPair(num) {
         watch(num);
       } else if (state === 'already_connected') {
         clearInterval(pollTimer);
-        show('✅ PEHLE SE CONNECTED', 'ok');
+        show('✅ PEHLE SE CONNECTED', 'ok', { help: data.message || '' });
       } else if (state === 'queued') {
         show(`LINE ME ${data.position || ''}`, 'wait', { help: `Line me ${data.position || ''} number par ho. Code aate hi yahin dikhega — dobara click nahi karna.` });
       } else if (state === 'reconnecting') {
