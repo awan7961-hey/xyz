@@ -5,9 +5,9 @@
 //   Both                 -> all three files
 // Usage: reply to any video with .livephoto [android|iphone|both] [mute]
 // Default is android. Clip is 3s from the start, cover frame is the middle
-// of the clip, audio kept unless "mute" is given. Files are sent as
-// DOCUMENTS — sending as an image would re-encode the JPEG and destroy
-// the embedded video.
+// of the clip, audio kept unless "mute" is given. Files are sent as PHOTO /
+// VIDEO — Zahid tested 2026-12-15: sending the Motion Photo as a photo
+// keeps it playing in Google Photos; as a document it did not play.
 'use strict';
 
 const { cmd } = require('../cmd');
@@ -177,19 +177,21 @@ cmd(
       if (target === 'android' || target === 'both') {
         const clip = await extractClip(videoBuf, start, duration, mute, false);
         const mpJpg = createAndroidMotionPhoto(cover, clip, presentationUs);
+        // Send as PHOTO (not document) so Google Photos plays the Motion Photo.
         await sock.sendMessage(jid, {
-          document: mpJpg, mimetype: 'image/jpeg', fileName: `${base}MP.jpg`,
+          image: mpJpg,
           caption: `📸 *Motion Photo* — open in Google Photos to play it.\n🎬 ${duration.toFixed(1)}s clip${mute ? ' (muted)' : ''}`,
         }, { quoted: msg });
       }
       if (target === 'iphone' || target === 'both') {
         const clipMov = await extractClip(videoBuf, start, duration, mute, true);
+        // Send as PHOTO + VIDEO (not documents) so iPhone Photos plays it.
         await sock.sendMessage(jid, {
-          document: cover, mimetype: 'image/jpeg', fileName: `${base}.jpg`,
-          caption: `📸 *Live Photo* — keep the .jpg and .mov together (same name) so iPhone Photos plays it.\n🎬 ${duration.toFixed(1)}s clip${mute ? ' (muted)' : ''}`,
+          image: cover,
+          caption: `📸 *Live Photo* — keep the photo and the video together (same name) so iPhone Photos plays it.\n🎬 ${duration.toFixed(1)}s clip${mute ? ' (muted)' : ''}`,
         }, { quoted: msg });
         await sock.sendMessage(jid, {
-          document: clipMov, mimetype: 'video/quicktime', fileName: `${base}.mov`,
+          video: clipMov, mimetype: 'video/quicktime', fileName: `${base}.mov`,
         }, { quoted: msg });
       }
       console.log(`[livephoto] ${target} done in ${((Date.now() - t0) / 1000).toFixed(1)}s`);

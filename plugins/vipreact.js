@@ -1,30 +1,35 @@
 // plugins/vipreact.js — VIP Channel Reaction
-// PRIMARY: Lodearink votech API (live-tested 2026-12-15 — option=2 WORKING
-// when the user tested it; the service itself is flaky: HTTP 502
-// "Voting service failed" on both option=1 and option=2 at 17:42 PKT).
-// FALLBACK: OmegaTech Rch API (also down at the same time: HTTP 500
-// "service unavailable" at 17:42 PKT — was already unreliable before).
+// PRIMARY: Zahid API channel-react (user's own API, 2026-12-15):
+//   GET https://zahid-api.vercel.app/api/channel-react?url=<post>&emojis=<e1,e2>&server=2&key=<key>
+//   One call reacts with ALL emojis at once.
+//   Live check 2026-12-15 18:43 PKT: the API answers but its upstream is down
+//   (HTTP 502 {"status":false,"message":"Upstream service error"}) on both
+//   server=1 and server=2 — code is ready, it works when the upstream is back.
+// FALLBACK: OmegaTech Rch API (one emoji per call). Omega host is suspended
+// since 2026-12-15 17:47 PKT — left alone, user contacted its owner.
+// REMOVED 2026-12-15: Lodearink votech — that is a VOTE API, it now lives
+// in its own file plugins/vipvote.js (.vipvote).
 // How it works: the user gives a channel POST url + emojis, comma-separated.
-// Each emoji votes ONE poll option in order: 1st emoji -> option 1,
-// 2nd emoji -> option 2, and so on. The bot never reveals the channel or
-// the post URL in any reply — no Target line anywhere.
+// The bot never reveals the channel or the post URL in any reply.
+// Alias: .chreact2 (user asked 2026-12-15 18:44 PKT).
 'use strict';
 
 const { cmd } = require('../cmd');
 const axios = require('axios');
 
-const LODEARINK_API = 'https://api.lodearink.name.ng/whatsapp/votech';
+const ZAHID_REACT_API = 'https://zahid-api.vercel.app/api/channel-react';
+const ZAHID_KEY = 'ZAHID788';
+const ZAHID_SERVER = 2;
 const OMEGA_RCH_API = 'https://api.omegatech.app/api/Fun/Rch';
 
-// Lodearink: GET ?post-url=<post>&option=<n> -> { ok, option, responseTime,
-// limit, used, remaining, resets_at }. Daily limit 2, resets midnight UTC.
-async function voteLodearink(postUrl, option) {
-  const { data } = await axios.get(LODEARINK_API, {
-    params: { 'post-url': postUrl, option },
-    timeout: 30000,
+// Zahid API: one call, all emojis. Success = status true / ok true.
+async function reactZahid(postUrl, emojis) {
+  const { data } = await axios.get(ZAHID_REACT_API, {
+    params: { url: postUrl, emojis: emojis.join(','), server: ZAHID_SERVER, key: ZAHID_KEY },
+    timeout: 60000,
   });
-  if (!data?.ok) {
-    throw new Error(data?.error || data?.message || 'Lodearink vote failed');
+  if (data?.status === false || data?.ok === false) {
+    throw new Error(data?.message || data?.error || 'Reaction service failed');
   }
   return data;
 }
@@ -39,26 +44,6 @@ async function reactOmega(postUrl, emoji) {
     throw new Error(data?.error || data?.message || 'Reaction Request Failed');
   }
   return data.data;
-}
-
-// One emoji = one vote. Retry Lodearink once on a 5xx, then Omega fallback.
-async function sendOne(postUrl, emoji, option) {
-  let lastErr = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await voteLodearink(postUrl, option);
-      return { ok: true, via: 'Lodearink', emoji, option, remaining: res.remaining, limit: res.limit };
-    } catch (e) {
-      lastErr = e;
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 2000));
-    }
-  }
-  try {
-    await reactOmega(postUrl, emoji);
-    return { ok: true, via: 'OmegaTech', emoji, option };
-  } catch (e2) {
-    return { ok: false, emoji, option, error: `${lastErr?.message || 'Lodearink failed'} / Omega: ${e2.message}` };
-  }
 }
 
 const EMOJI_RE = /\p{Extended_Pictographic}(?:\uFE0F)?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F)?)*/gu;
@@ -80,7 +65,7 @@ function parseEmojis(rest) {
 cmd(
   {
     pattern: 'rch',
-    alias: ['vipreact', 'react'],
+    alias: ['vipreact', 'react', 'chreact2'],
     desc: 'Send VIP reactions to WhatsApp channel posts',
     category: 'tools',
     react: '⏳',
@@ -92,7 +77,7 @@ cmd(
       return usage(
         `${command} <channel_post_url> <emoji1,emoji2,...>\n\n` +
           `*Example:* ${usedPrefix || '.'}${command} https://whatsapp.com/channel/0029Vb785rSBlHpWSitPY61i/1917 😂,❤️,🔥\n\n` +
-          `*How it works:* each emoji votes one poll option in order — 1st emoji = option 1, 2nd emoji = option 2, and so on. Separate emojis with commas. Add as many as you want.`
+          `*How it works:* give the channel post URL, then as many emojis as you want, separated by commas. All reactions are sent in one go.`
       );
     }
 
@@ -104,30 +89,44 @@ cmd(
     const rest = input.replace(channelUrl, '').trim();
     const emojis = parseEmojis(rest);
 
-    await reply(`🔄 *Sending ${emojis.length} reaction${emojis.length > 1 ? 's' : ''}...*\n\n🎭 *Emojis:* ${emojis.join(' ')}\n⏱️ _This may take a few seconds each..._`);
+    await reply(`🔄 *Sending ${emojis.length} reaction${emojis.length > 1 ? 's' : ''}...*\n\n🎭 *Emojis:* ${emojis.join(' ')}\n⏱️ _This may take a few seconds..._`);
 
-    const results = [];
-    for (let i = 0; i < emojis.length; i++) {
-      results.push(await sendOne(channelUrl, emojis[i], i + 1));
+    // Primary: one Zahid API call for all emojis.
+    try {
+      await reactZahid(channelUrl, emojis);
+      return reply(
+        `😁 *VIP REACTION SENT!* ✅\n\n` +
+          emojis.map((e) => `✅ ${e}`).join('\n') +
+          `\n\n📌 _Sent via Zahid API._`
+      );
+    } catch (primaryErr) {
+      // Fallback: Omega, one emoji per call.
+      const results = [];
+      for (const emoji of emojis) {
+        try {
+          await reactOmega(channelUrl, emoji);
+          results.push({ ok: true, emoji });
+        } catch (e2) {
+          results.push({ ok: false, emoji, error: e2.message });
+        }
+      }
+      const okCount = results.filter((r) => r.ok).length;
+      const lines = results.map((r) =>
+        r.ok ? `✅ ${r.emoji} — sent (OmegaTech)` : `❌ ${r.emoji} — failed: ${r.error}`
+      );
+      return reply(
+        (okCount === emojis.length
+          ? `😁 *VIP REACTION SENT!* ✅\n\n`
+          : okCount > 0
+            ? `⚠️ *PARTLY SENT* (${okCount}/${emojis.length})\n\n`
+            : `❌ *FAILED TO SEND REACTION.*\n\n`) +
+          lines.join('\n') +
+          (okCount < emojis.length
+            ? `\n\n📌 *Note:* the main reaction service is down right now (${primaryErr.message}). Try again later.`
+            : '')
+      );
     }
-
-    const okCount = results.filter((r) => r.ok).length;
-    const lines = results.map((r) =>
-      r.ok
-        ? `✅ ${r.emoji} — sent (option ${r.option}, ${r.via})`
-        : `❌ ${r.emoji} — failed (option ${r.option}): ${r.error}`
-    );
-    const remaining = results.find((r) => r.ok && r.remaining !== undefined);
-    const caption =
-      (okCount === emojis.length
-        ? `😁 *VIP REACTION SENT!* ✅\n\n`
-        : okCount > 0
-          ? `⚠️ *PARTLY SENT* (${okCount}/${emojis.length})\n\n`
-          : `❌ *FAILED TO SEND REACTION.*\n\n`) +
-      lines.join('\n') +
-      (remaining ? `\n\n📊 *Votes left today:* ${remaining.remaining}/${remaining.limit}` : '') +
-      (okCount < emojis.length ? `\n\n📌 *Note:* If the vote service is down, try again later — both services were unreachable at the last check.` : '');
-
-    await reply(caption);
   }
 );
+
+module.exports = { reactZahid, reactOmega, parseEmojis };

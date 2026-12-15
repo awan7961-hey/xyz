@@ -1,13 +1,29 @@
 // plugins/aio.js — AIO Downloader with Apple Music NativeFlow Menu (Query + Link)
+//
+// FIX 2026-12-15: the old code only used the Zahid aio2 API, whose download
+// links come from omdown.site and are IP-LOCKED to omdown's own server
+// ("Media stream is strictly locked to the original requester IP" — live
+// test 2026-12-15 18:44 PKT: HTTP 403 from any other IP). That is why the
+// menu showed but the download failed. Now:
+//   - URL input -> Lodearink /aio for METADATA (title/author/duration/
+//     qualities/thumbnail — live-tested on YouTube, TikTok, Instagram,
+//     Facebook, Spotify, all HTTP 200) -> reply-number format menu ->
+//     the actual file comes from MINATO (verified working downloaders).
+//   - Search query -> the old aio2 NativeFlow flow, but its download step
+//     also tries Minato first for known platforms, omdown URLs last.
+//   - Lodearink /aio download URLs are NOT used (same IP-lock).
 
 'use strict';
 
 const axios = require('axios');
-const { cmd } = require('../cmd');
+const { cmd, onReply } = require('../cmd');
 const dl = require('../lib/downloader');
 const { prepareWAMessageMedia } = require('wahab-baileys');
 
 const API_BASE = 'https://zahid-api.vercel.app/api/aio2';
+const LODEARINK_AIO = 'https://api.lodearink.name.ng/aio';
+const MINATO_BASE = 'https://minato-api.onrender.com';
+const MINATO_KEY = 'minato'; // public docs default apikey (not a secret)
 const API_KEY = 'ZAHID788';
 const DEFAULT_VIDEO_FORMAT = 'yt_135_480p';
 const DEFAULT_AUDIO_FORMAT = 'mp3';
@@ -118,6 +134,194 @@ async function callAioApi({ query, type, videoFormat, audioFormat = DEFAULT_AUDI
 
   return resData;
 }
+
+
+// ─── Lodearink /aio — metadata only (its download URLs are IP-locked) ───
+async function callLodearinkAio(mediaUrl) {
+  const { data } = await axios.get(LODEARINK_AIO, {
+    params: { url: mediaUrl },
+    timeout: 90000,
+    headers: { 'User-Agent': UA, Accept: 'application/json' },
+  });
+  if (!data || data.status !== 'success' || data.error) {
+    throw new Error(data?.error || data?.message || 'Could not read that link');
+  }
+  return data;
+}
+
+// ─── Minato — the working file source ────────────────────────────────────
+const MINATO_DL = {
+  youtube: { audio: '/api/download/ytaudio', video: '/api/download/ytmp4' },
+  spotify: { audio: '/api/spotify' },
+  tiktok: { video: '/api/download/tiktok', audio: '/api/download/tiktok' },
+  instagram: { video: '/api/download/instagram' },
+  facebook: { video: '/api/download/facebook' },
+  twitter: { video: '/api/download/twitter' },
+};
+
+function minatoPickUrl(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  for (const k of ['download', 'dl_url', 'url', 'image', 'image_url']) {
+    if (typeof obj[k] === 'string' && /^https?:\/\//i.test(obj[k])) return obj[k];
+  }
+  return null;
+}
+
+function sniffKind(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8) return 'image';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'gif';
+  if (buf.slice(4, 8).toString() === 'ftyp') return 'video';
+  if ((buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)) return 'audio';
+  if (buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) return 'audio';
+  return null;
+}
+
+// Returns { buf, kind } for a platform + kind ('audio' | 'video' | 'image').
+// YouTube video is 480p via Minato (that is what its downloader gives).
+async function minatoDownload(platform, mediaUrl, kind) {
+  const plat = String(platform || '').toLowerCase();
+  const map = MINATO_DL[plat];
+  if (!map) throw new Error(`No downloader for ${platform || 'this platform'}`);
+  const path = map[kind] || map.video || map.audio;
+  if (!path) throw new Error(`No ${kind} download for ${platform}`);
+  const { data } = await axios.get(MINATO_BASE + path, {
+    params: { apikey: MINATO_KEY, url: mediaUrl },
+    timeout: 60000,
+  });
+  if (data && data.success === false) {
+    throw new Error((data.result && data.result.error) || data.error || data.message || 'Minato request failed');
+  }
+  const res = data && data.result !== undefined ? data.result : data;
+  const fileUrl = minatoPickUrl(res);
+  if (!fileUrl) throw new Error('Minato gave no download link');
+  const buf = await dl.fetchBuffer(fileUrl, { maxBytes: dl.MAX_FILE, headers: { 'User-Agent': UA, Accept: '*/*' } });
+  if (!Buffer.isBuffer(buf) || buf.length < 1024) throw new Error('Empty file received');
+  return { buf, kind: sniffKind(buf) || kind };
+}
+
+function platformOf(url) {
+  const u = String(url || '').toLowerCase();
+  if (u.includes('youtu')) return 'youtube';
+  if (u.includes('tiktok')) return 'tiktok';
+  if (u.includes('instagram')) return 'instagram';
+  if (u.includes('facebook') || u.includes('fb.watch')) return 'facebook';
+  if (u.includes('twitter') || u.includes('x.com')) return 'twitter';
+  if (u.includes('spotify')) return 'spotify';
+  return '';
+}
+
+// ─── Lodearink URL flow: metadata -> format menu -> Minato download ──────
+function lodeFormats(meta) {
+  const opts = [];
+  const videoCount = Number(meta?.video?.count) || 0;
+  const audioCount = Number(meta?.audio?.count) || 0;
+  const images = Array.isArray(meta?.images) ? meta.images : [];
+  const isSlide = Boolean(meta?.carousel?.is_carousel || Number(meta?.media?.slide_count) > 0);
+  if (audioCount > 0) opts.push({ key: 'audio', label: '🎧 Audio MP3', kind: 'audio' });
+  if (videoCount > 0) opts.push({ key: 'video', label: '🎬 Video MP4', kind: 'video' });
+  if (images.length > 0 && (isSlide || videoCount === 0)) {
+    opts.push({ key: 'photos', label: `🖼️ Photos (${images.length})`, kind: 'image' });
+  }
+  if (!opts.length && images.length > 0) opts.push({ key: 'photos', label: `🖼️ Photos (${images.length})`, kind: 'image' });
+  return opts;
+}
+
+async function deliverMinato(conn, ctx, meta, mediaUrl, kind, title, author, seconds) {
+  const { buf, kind: realKind } = await minatoDownload(meta.platform, mediaUrl, kind);
+  const thumbUrl = meta?.thumbnail?.url || '';
+  let thumbBuf = null;
+  if (thumbUrl) {
+    try {
+      const rawThumb = await getCleanThumbnail(thumbUrl);
+      if (rawThumb.length > 50) thumbBuf = rawThumb;
+    } catch { thumbBuf = null; }
+  }
+  if (realKind === 'video') {
+    await dl.sendVideoSmart(ctx, buf, {
+      title, seconds,
+      caption: `🎬 *${title}*\n👤 *${author}*\n🌐 *${clean(meta.platform_name || meta.platform || 'Media', 30)}*\n\n${FOOTER_TEXT}`,
+      jpegThumbnail: thumbBuf, thumbUrl,
+    });
+  } else if (realKind === 'audio') {
+    await dl.sendAudioSmart(ctx, buf, { seconds });
+  } else if (realKind === 'image' || realKind === 'gif') {
+    await conn.sendMessage(ctx.jid, { image: buf, caption: `🖼️ *${title}*` }, { quoted: ctx.msg });
+  } else {
+    await conn.sendMessage(ctx.jid, { document: buf, mimetype: 'application/octet-stream', fileName: `${clean(title, 60)}.bin` }, { quoted: ctx.msg });
+  }
+}
+
+async function handleLodearinkUrl(conn, ctx, mediaUrl, directReq) {
+  try {
+    await conn.sendMessage(ctx.jid, { react: { text: '⏳', key: ctx.msg.key } }).catch(() => {});
+    const meta = await callLodearinkAio(mediaUrl);
+    const content = meta.content || {};
+    const title = clean(content.title || meta.attribution?.title || mediaUrl, 110);
+    const author = clean(meta.author?.name || meta.attribution?.author || 'Unknown', 80);
+    const seconds = Number(content.duration_seconds) || 0;
+    const platform = clean(meta.platform_name || meta.platform || 'Media', 30);
+    const qualities = Array.isArray(meta.available_qualities) && meta.available_qualities.length
+      ? clean(meta.available_qualities.slice(0, 8).join(', '), 110)
+      : '';
+    const opts = lodeFormats(meta);
+
+    // Direct mode: ".aio <url> audio" / ".aio <url> 720p" — no menu.
+    if (directReq) {
+      const kind = directReq.type === 'audio' ? 'audio' : 'video';
+      if (!opts.some((o) => o.kind === kind)) {
+        throw new Error(`No ${kind} available for this link`);
+      }
+      await deliverMinato(conn, ctx, meta, mediaUrl, kind, title, author, seconds);
+      await conn.sendMessage(ctx.jid, { react: { text: '✅', key: ctx.msg.key } }).catch(() => {});
+      return;
+    }
+
+    if (!opts.length) throw new Error('No downloadable media found for this link');
+    const lines = [
+      `📌 *Title:* ${title}`,
+      `👤 *Author:* ${author}`,
+      `🌐 *Platform:* ${platform}`,
+      `⏱️ *Duration:* ${clean(content.duration_label || 'N/A', 25)}`,
+    ];
+    if (qualities) lines.push(`🎞️ *Qualities found:* ${qualities}`);
+    lines.push('', '*Reply with a number:*', ...opts.map((o, i) => `${i + 1}. ${o.label}`));
+    await ctx.sendMenu({ text: lines.join('\n') }, 'aio:formats', { meta, mediaUrl, title, author, seconds, opts });
+    await conn.sendMessage(ctx.jid, { react: { text: '✅', key: ctx.msg.key } }).catch(() => {});
+  } catch (error) {
+    console.error('[AIO LODEARINK ERROR]', error);
+    await conn.sendMessage(ctx.jid, { react: { text: '❌', key: ctx.msg.key } }).catch(() => {});
+    await ctx.reply(`❌ ${clean(errMsg(error), 180)}`);
+  }
+}
+
+onReply('aio:formats', async (conn, mek, m, ctx, sel) => {
+  const { meta, mediaUrl, title, author, seconds, opts } = sel.data;
+  const opt = sel.num && opts[sel.num - 1];
+  if (!opt) {
+    await ctx.reply(`⚠️ Reply with a number from 1 to ${opts.length}.`);
+    return false;
+  }
+  try {
+    if (opt.key === 'photos') {
+      const images = (meta.images || []).map((i) => i.url).filter(Boolean);
+      for (const imgUrl of images.slice(0, 10)) {
+        try {
+          const buf = await dl.fetchBuffer(imgUrl, { maxBytes: 20 * 1024 * 1024, headers: { 'User-Agent': UA, Accept: 'image/*,*/*;q=0.8' } });
+          if (buf?.length > 1024) {
+            await conn.sendMessage(ctx.jid, { image: buf, caption: `🖼️ *${title}*` }, { quoted: m });
+          }
+        } catch { /* skip one bad photo */ }
+      }
+      return;
+    }
+    await deliverMinato(conn, ctx, meta, mediaUrl, opt.kind, title, author, seconds);
+  } catch (error) {
+    console.error('[AIO FORMAT ERROR]', error);
+    await ctx.reply(`❌ ${clean(errMsg(error), 180)}`);
+  }
+});
 
 function parseDirectDownloadRequest(rawText) {
   const input = String(rawText || '').trim();
@@ -393,6 +597,22 @@ async function handleAioDownload(conn, ctx, { query, type, videoFormat }) {
 
     const selectedList = Array.isArray(resData.selected_formats) ? resData.selected_formats : [];
     const selectedFmt = selectedList[0] || {};
+
+    // Minato first: aio2's omdown links are IP-locked and fail from the bot.
+    const srcUrl = resData.url || searchInfo.matched_url || query;
+    const plat = platformOf(srcUrl) || String(resData.platform || '').toLowerCase();
+    if (plat && MINATO_DL[plat]) {
+      try {
+        const kind = type === 'audio' || selectedFmt.kind === 'audio' ? 'audio' : 'video';
+        await deliverMinato(conn, ctx, { platform: plat, platform_name: resData.platform_name }, srcUrl, kind, title, author, seconds);
+        await conn.sendMessage(ctx.jid, { react: { text: '✅', key: ctx.msg.key } }).catch(() => {});
+        return;
+      } catch (minatoErr) {
+        console.error('[AIO MINATO FALLBACK]', minatoErr.message);
+        // fall through to the omdown URLs below
+      }
+    }
+
     const mediaUrls = getMediaUrls(selectedFmt);
 
     if (!mediaUrls.length) {
@@ -451,6 +671,12 @@ cmd(
     const input = String(ctx.text || '').trim();
     if (!input) {
       return ctx.usage(`${primaryCmd.slice(1)} kgf movie\n${primaryCmd.slice(1)} https://youtu.be/VIDEO_ID`);
+    }
+
+    // A link -> Lodearink metadata + Minato download (aio2's links are IP-locked).
+    if (/^https?:\/\//i.test(input)) {
+      const directReq = parseDirectDownloadRequest(input);
+      return handleLodearinkUrl(conn, ctx, input.split(/\s+/)[0], directReq);
     }
 
     const directReq = parseDirectDownloadRequest(input);
