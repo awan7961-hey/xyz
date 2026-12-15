@@ -5,9 +5,20 @@
 //   Both                 -> all three files
 // Usage: reply to any video with .livephoto [android|iphone|both] [mute]
 // Default is android. Clip is 3s from the start, cover frame is the middle
-// of the clip, audio kept unless "mute" is given. Files are sent as PHOTO /
-// VIDEO — Zahid tested 2026-12-15: sending the Motion Photo as a photo
-// keeps it playing in Google Photos; as a document it did not play.
+// of the clip, audio kept unless "mute" is given. Files are sent as
+// DOCUMENTS — this is deliberate, proven by the user's own live test
+// (2026-12-15 19:18 PKT screenshot):
+//   - Sending the MP.jpg as an IMAGE loses the motion data: WhatsApp
+//     strips the XMP + trailing video from images sent via the API, so it
+//     arrives as a plain photo (no motion badge). Baileys itself sends the
+//     raw bytes (verified from wahab-baileys 1.0.0 source: encryptedStream
+//     AES-encrypts the stream as-is, no re-encode) — the strip happens in
+//     WhatsApp's server-side image processing, and there is no proto flag
+//     to mark an imageMessage as a motion photo.
+//   - Sending as a DOCUMENT keeps every byte (392 kB file intact). Open
+//     the document and share/send it as a photo, and it plays as a real
+//     Motion Photo with the badge — the user proved this himself.
+// So: document send + a caption that tells the user the one-tap step.
 'use strict';
 
 const { cmd } = require('../cmd');
@@ -177,21 +188,21 @@ cmd(
       if (target === 'android' || target === 'both') {
         const clip = await extractClip(videoBuf, start, duration, mute, false);
         const mpJpg = createAndroidMotionPhoto(cover, clip, presentationUs);
-        // Send as PHOTO (not document) so Google Photos plays the Motion Photo.
+        // DOCUMENT, not image: image send strips the motion data (see header).
         await sock.sendMessage(jid, {
-          image: mpJpg,
-          caption: `📸 *Motion Photo* — open in Google Photos to play it.\n🎬 ${duration.toFixed(1)}s clip${mute ? ' (muted)' : ''}`,
+          document: mpJpg, mimetype: 'image/jpeg', fileName: `${base}MP.jpg`,
+          caption: `📸 *Motion Photo* — open this file and share it as a photo: it will play as a Motion Photo in Google Photos.\n🎬 ${duration.toFixed(1)}s clip${mute ? ' (muted)' : ''}`,
         }, { quoted: msg });
       }
       if (target === 'iphone' || target === 'both') {
         const clipMov = await extractClip(videoBuf, start, duration, mute, true);
-        // Send as PHOTO + VIDEO (not documents) so iPhone Photos plays it.
+        // DOCUMENTS, not photo/video: the .mov must stay byte-identical to pair with the .jpg.
         await sock.sendMessage(jid, {
-          image: cover,
-          caption: `📸 *Live Photo* — keep the photo and the video together (same name) so iPhone Photos plays it.\n🎬 ${duration.toFixed(1)}s clip${mute ? ' (muted)' : ''}`,
+          document: cover, mimetype: 'image/jpeg', fileName: `${base}.jpg`,
+          caption: `📸 *Live Photo* — keep the .jpg and .mov together (same name) so iPhone Photos plays it.\n🎬 ${duration.toFixed(1)}s clip${mute ? ' (muted)' : ''}`,
         }, { quoted: msg });
         await sock.sendMessage(jid, {
-          video: clipMov, mimetype: 'video/quicktime', fileName: `${base}.mov`,
+          document: clipMov, mimetype: 'video/quicktime', fileName: `${base}.mov`,
         }, { quoted: msg });
       }
       console.log(`[livephoto] ${target} done in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
