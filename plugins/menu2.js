@@ -150,12 +150,8 @@ function buildCommandsSection(prefix) {
   };
 }
 
-cmd({
-  pattern: 'menu2',
-  desc: 'Show styled interactive menu',
-  category: 'general',
-  filename: __filename,
-}, async (conn, mek, m, ctx = {}) => {
+// Handler naam se (lib/menuStyles.js catalog style ke liye export karta hai).
+async function menu2Handler(conn, mek, m, ctx = {}) {
   const client = ctx.sock || conn;
   const cfg = ctx.config || require('../config') || {};
 
@@ -379,4 +375,14 @@ cmd({
       await ctx.reply(`❌ menu2 error: ${err.message}`);
     }
   }
-});
+}
+
+cmd({
+  pattern: 'menu2',
+  desc: 'Show styled interactive menu',
+  category: 'general',
+  filename: __filename,
+}, menu2Handler);
+
+// lib/menuStyles.js (catalog style) ke liye export — .menu router isay bulata hai.
+module.exports = { menu2Handler };

@@ -112,6 +112,7 @@ const config = {
     botImage:     '',                                                        // .bot image (reply to image) — user ki apni image (base64), khaali ho to default bot.png
     prefix:       env('PREFIX',       '.'),                                     // .setprefix  (. , * / - ! # $ …)
     mode:         env('WORK_TYPE',    'private').toLowerCase() === 'private' ? 'private' : 'public',   // .mode public|private — default PRIVATE (2026-12-15): naya bot private hi rahe, public sirf owner khud kare
+    menuStyle:    'simple',                                                     // .setmenu — menu style (simple|queen|pick|native|catalog|location|carousel|latest)
 
     // ── AI chatbot (plugins/chatbot.js) ──
     chatbot:      false,                                                        // .chatbot on|off
