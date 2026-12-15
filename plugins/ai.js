@@ -53,6 +53,8 @@
 const { cmd } = require('../cmd');
 const axios = require('axios');
 const config = require('../config');
+const FormData = require('form-data');
+const { downloadMediaMessage } = require('wahab-baileys');
 
 const SYSTEM = `You are ${config.botName}, a friendly WhatsApp assistant. ` +
   'Reply in the same language the user writes (Roman Urdu, Urdu, Hindi or English). Keep answers clear and reasonably short.';
@@ -538,5 +540,95 @@ textCmd('giftedcustom', 'Ask Gifted Custom (fallback)', [giftedText('custom', 'C
 textCmd('giftedvenice', 'Ask Gifted Venice (fallback)', [giftedText('venice', 'Venice'), TEXT.minatoChat]);
 textCmd('giftedunlimited', 'Ask Gifted UnlimitedAI (fallback)', [giftedText('unlimitedai', 'UnlimitedAI'), TEXT.minatoChat]);
 imageCmd('giftedflux', 'Generate an image (Gifted Flux)', [giftedImage('fluximg', 'Flux'), IMAGE.pollinations]);
+
+
+// ── IMAGE UPSCALE (Qadeer, fallback Omega Hd) ──────────────────────────────
+// Qadeer AI API https://qadeer-ai-api.vercel.app — POST /api/v1/image/upscale
+// body { url, scale, enhance } + free key (PUBLIC key from the site's own
+// /api/keys page — daily 500, monthly 15000, works on every endpoint):
+//   x-api-key: qdr_free_cd948d626133aeb0
+// Live-tested 2026-12-15: scale=8 and scale=2 BOTH return scale "2" —
+// the API does 2x only, so we send scale 2. Result: data.result image URL
+// (verified reachable, 330KB JPEG). Slow (~40s) — be patient.
+// Fallback: OmegaTech Hd upscale (live-tested 2026-12-15, data.outputUrl).
+// Input: image URL in text, or reply to an image (uploaded to Catbox first).
+const QADEER_KEY = 'qdr_free_cd948d626133aeb0';
+const QADEER_UPSCALE = 'https://qadeer-ai-api.vercel.app/api/v1/image/upscale';
+const OMEGA_HD_UPSCALE = 'https://api.omegatech.app/api/ai/Hd';
+
+async function uploadCatboxMini(buffer) {
+  const form = new FormData();
+  form.append('reqtype', 'fileupload');
+  form.append('fileToUpload', buffer, { filename: 'image.jpg', contentType: 'image/jpeg', knownLength: buffer.length });
+  const { data, status } = await axios.post('https://catbox.moe/user/api.php', form, {
+    headers: { ...form.getHeaders(), 'User-Agent': 'Mozilla/5.0', Accept: 'text/plain, */*', Origin: 'https://catbox.moe', Referer: 'https://catbox.moe/' },
+    maxRedirects: 5, validateStatus: () => true, timeout: 60000,
+  });
+  const text = typeof data === 'string' ? data.trim() : '';
+  if (status < 200 || status >= 300 || !/^https:\/\/files\.catbox\.moe\/\S+$/i.test(text)) {
+    throw new Error(`Catbox upload failed (HTTP ${status})`);
+  }
+  return text;
+}
+
+async function qadeerUpscale(imageUrl) {
+  const { data } = await axios.post(QADEER_UPSCALE, { url: imageUrl, scale: 2, enhance: true }, {
+    headers: { 'Content-Type': 'application/json', 'x-api-key': QADEER_KEY },
+    timeout: 180000,
+  });
+  const out = data?.data?.result || data?.result;
+  if (!data?.success && !out) throw new Error(data?.error || 'Qadeer upscale failed');
+  if (!out || typeof out !== 'string') throw new Error('Qadeer upscale returned no image');
+  return out;
+}
+
+async function omegaHdUpscale(imageUrl) {
+  const { data } = await axios.get(OMEGA_HD_UPSCALE, {
+    params: { action: 'upscale', image: imageUrl },
+    timeout: 120000,
+  });
+  const out = data?.data?.outputUrl || data?.outputUrl;
+  if (!data?.success && !out) throw new Error(data?.error || 'Omega Hd upscale failed');
+  if (!out || typeof out !== 'string') throw new Error('Omega Hd upscale returned no image');
+  return out;
+}
+
+cmd(
+  {
+    pattern: 'upscale',
+    desc: 'Enhance an image (2x upscale)',
+    category: 'ai',
+    filename: __filename,
+  },
+  async (conn, mek, m, ctx) => {
+    const { sock, jid, msg, text, reply, usage } = ctx;
+    let imageUrl = (text || '').match(/https?:\/\/\S+/i)?.[0] || '';
+    try {
+      if (!imageUrl) {
+        const med = typeof ctx.media === 'function' ? ctx.media() : null;
+        if (med && /image/i.test(med.type || '')) {
+          await reply('📤 *Uploading your image...*');
+          const buf = await downloadMediaMessage(med.message, 'buffer', {}, { reuploadRequest: conn.updateMediaMessage });
+          imageUrl = await uploadCatboxMini(buf);
+        }
+      }
+      if (!imageUrl) return usage('upscale <image_url>  — or reply to an image with .upscale');
+      await reply('✨ *Enhancing your image...*\n\n⏱️ _This takes 30-60 seconds. Please wait..._');
+      let outUrl;
+      try {
+        outUrl = await qadeerUpscale(imageUrl);
+      } catch (qErr) {
+        console.warn('[upscale] Qadeer error, trying Omega Hd fallback:', qErr.message);
+        outUrl = await omegaHdUpscale(imageUrl);
+      }
+      const buf = await downloadImage(outUrl);
+      if (!isImageBuffer(buf)) throw new Error('Upscaled image download failed');
+      await sock.sendMessage(jid, { image: buf, caption: '✨ *Enhanced!* (2x upscale)' }, { quoted: msg });
+    } catch (err) {
+      console.error('[upscale] Error:', err);
+      return reply(`❌ Image enhance failed: ${err.message}`);
+    }
+  }
+);
 
 module.exports = { extractText, isImageBuffer, stringToImageBuffer, findImageUrl, TEXT, IMAGE, runTextChain, runImageChain };
