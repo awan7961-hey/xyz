@@ -38,6 +38,33 @@ function normalizeJid(jid, client) {
   return decoded.replace(/:\d+@/g, '@').trim();
 }
 
+// 2026-12-15: 1:1 / self-DM me biz node buttons strip kar deta hai
+// (WhatsApp non-business sender ke native_flow ko 1:1 me render nahi karta);
+// groups me biz node rehta hai (proven path). Purana bot node ghalat nesting
+// me tha (biz node ke content ke andar) — 1:1 ke liye ab koi node nahi bhejta.
+function buildAdditionalNodes(from) {
+  if (from && !String(from).endsWith('@g.us')) return [];
+  return [
+    {
+      tag: 'biz',
+      attrs: {},
+      content: [
+        {
+          tag: 'interactive',
+          attrs: { type: 'native_flow', v: '1' },
+          content: [
+            {
+              tag: 'native_flow',
+              attrs: { v: '2', name: 'mixed' },
+              content: undefined,
+            },
+          ],
+        },
+      ],
+    },
+  ];
+}
+
 function formatRuntimeShort() {
   if (typeof getUptime === 'function') {
     return getUptime();
@@ -340,33 +367,7 @@ cmd({
       }
     );
 
-    const additionalNodes = [
-      {
-        tag: 'biz',
-        attrs: {},
-        content: [
-          {
-            tag: 'interactive',
-            attrs: { type: 'native_flow', v: '1' },
-            content: [
-              {
-                tag: 'native_flow',
-                attrs: { v: '2', name: 'mixed' },
-                content: undefined,
-              },
-            ],
-          },
-        ],
-      },
-    ];
-
-    if (!String(from).endsWith('@g.us')) {
-      additionalNodes[0].content.push({
-        tag: 'bot',
-        attrs: { biz_bot: '1' },
-        content: undefined,
-      });
-    }
+    const additionalNodes = buildAdditionalNodes(from);
 
     await client.relayMessage(from, generated.message, {
       messageId: generated.key.id,
