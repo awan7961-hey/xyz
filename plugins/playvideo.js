@@ -12,6 +12,20 @@ const FOOTER = '> 𝐏σєωяє∂ 𝐁у 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌹';
 const OMINISAVE_MP4_API = 'https://www.ominisave.store/api/ytmp4';
 const OMINISAVE_MP3_API = 'https://www.ominisave.store/api/ytmp3_v2';
 
+// Minato fallback (live-tested 2026-12-15 — chaaron endpoints chal rahe hain):
+//   MP3 (URL):      /api/download/ytaudio?apikey=minato&url=<yt>  -> result.download (.mp3, 128kbps)
+//   MP3 (query):    /api/ytmp3?apikey=minato&query=<song>         -> download (.mp3)
+//   MP4 (URL):      /api/download/ytmp4?apikey=minato&url=<yt>   -> result.download (.mp4, 480p)
+//   MP4 (query):    /api/ytmp4?apikey=minato&query=<video>       -> download (.mp4)
+// apikey=minato Minato ki docs wali public default value hai (koi secret nahi).
+// Chain: Ominisave -> Minato -> btch. yt-search fail ho to Minato query se
+// seedha download (search + download aik call me).
+const MINATO_KEY = 'minato';
+const MINATO_MP3_URL = 'https://minato-api.onrender.com/api/download/ytaudio';
+const MINATO_MP4_URL = 'https://minato-api.onrender.com/api/download/ytmp4';
+const MINATO_MP3_QUERY = 'https://minato-api.onrender.com/api/ytmp3';
+const MINATO_MP4_QUERY = 'https://minato-api.onrender.com/api/ytmp4';
+
 const views = (n) =>
   !n ? '0' : n >= 1e9 ? (n / 1e9).toFixed(1) + 'B' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n);
 
@@ -130,6 +144,49 @@ async function fetchOminisaveAudio(youtubeUrl) {
   };
 }
 
+// ─── Minato fallback hitters ──────────────────────────────────────────────
+async function fetchMinatoVideo(youtubeUrl) {
+  const { data } = await withTimeout(
+    axios.get(MINATO_MP4_URL, { params: { apikey: MINATO_KEY, url: youtubeUrl }, timeout: 60000 }),
+    65000
+  );
+  const r = data?.result || data;
+  const dl = r?.download || r?.dl_url;
+  if (!dl || typeof dl !== 'string') throw new Error('Minato MP4 ne download link nahi diya');
+  return { downloadUrl: dl.trim(), title: r?.title || '' };
+}
+
+async function fetchMinatoAudio(youtubeUrl) {
+  const { data } = await withTimeout(
+    axios.get(MINATO_MP3_URL, { params: { apikey: MINATO_KEY, url: youtubeUrl }, timeout: 60000 }),
+    65000
+  );
+  const r = data?.result || data;
+  const dl = r?.download || r?.dl_url;
+  if (!dl || typeof dl !== 'string') throw new Error('Minato MP3 ne download link nahi diya');
+  return { downloadUrl: dl.trim(), title: r?.title || '' };
+}
+
+async function fetchMinatoVideoByQuery(query) {
+  const { data } = await withTimeout(
+    axios.get(MINATO_MP4_QUERY, { params: { apikey: MINATO_KEY, query }, timeout: 60000 }),
+    65000
+  );
+  const dl = data?.download;
+  if (!data?.success || !dl || typeof dl !== 'string') throw new Error('Minato MP4 query ne download link nahi diya');
+  return { downloadUrl: dl.trim(), title: data?.title || '', thumb: data?.thumbnail || '' };
+}
+
+async function fetchMinatoAudioByQuery(query) {
+  const { data } = await withTimeout(
+    axios.get(MINATO_MP3_QUERY, { params: { apikey: MINATO_KEY, query }, timeout: 60000 }),
+    65000
+  );
+  const dl = data?.download;
+  if (!data?.success || !dl || typeof dl !== 'string') throw new Error('Minato MP3 query ne download link nahi diya');
+  return { downloadUrl: dl.trim(), title: data?.title || '', thumb: data?.thumbnail || '' };
+}
+
 // ─── Direct Download URL -> Buffer (fast + safe) ────────────────────
 async function downloadDirectBuffer(downloadUrl, maxBytes) {
   const tryFetch = async (targetUrl) => {
@@ -195,7 +252,17 @@ cmd(
 
     const t0 = Date.now();
     try {
-      const video = await findVideo(text.trim());
+      const q = text.trim();
+      let video = null;
+      let directMinato = null;
+      try {
+        video = await findVideo(q);
+      } catch (findErr) {
+        // yt-search fail ho to Minato query se seedha download lo
+        directMinato = await fetchMinatoVideoByQuery(q).catch(() => null);
+        if (!directMinato?.downloadUrl) throw findErr;
+        video = { id: '', url: '', title: directMinato.title || 'YouTube Media', author: 'Unknown', timestamp: 'N/A', seconds: 0, views: 0, ago: 'N/A', thumb: directMinato.thumb || '' };
+      }
 
       if (video.seconds && video.seconds > 2 * 3600) {
         return reply('❌ Video 2 ghante se lambi hai — support nahi.');
@@ -208,14 +275,23 @@ cmd(
           : reply(captionVideo(video))
       ).catch(() => {});
 
-      // Backend se Ominisave API hit karke direct downloadUrl lo
+      // Chain: Ominisave -> Minato -> btch (koi aik chale to video mil jaye)
       let apiRes;
-      try {
-        apiRes = await fetchOminisaveVideo(video.url);
-      } catch (apiErr) {
-        console.warn('[video2] Ominisave error, trying btch fallback:', apiErr.message);
-        apiRes = await btchFallback(video.url, 'video');
-        if (!apiRes?.downloadUrl) throw apiErr;
+      if (directMinato) {
+        apiRes = directMinato;
+      } else {
+        try {
+          apiRes = await fetchOminisaveVideo(video.url);
+        } catch (apiErr) {
+          console.warn('[video2] Ominisave error, trying Minato fallback:', apiErr.message);
+          try {
+            apiRes = await fetchMinatoVideo(video.url);
+          } catch (minatoErr) {
+            console.warn('[video2] Minato error, trying btch fallback:', minatoErr.message);
+            apiRes = await btchFallback(video.url, 'video');
+            if (!apiRes?.downloadUrl) throw apiErr;
+          }
+        }
       }
 
       const buf = await downloadDirectBuffer(apiRes.downloadUrl, 750 * 1024 * 1024);
@@ -257,7 +333,17 @@ cmd(
 
     const t0 = Date.now();
     try {
-      const video = await findVideo(text.trim());
+      const q = text.trim();
+      let video = null;
+      let directMinato = null;
+      try {
+        video = await findVideo(q);
+      } catch (findErr) {
+        // yt-search fail ho to Minato query se seedha download lo
+        directMinato = await fetchMinatoAudioByQuery(q).catch(() => null);
+        if (!directMinato?.downloadUrl) throw findErr;
+        video = { id: '', url: '', title: directMinato.title || 'YouTube Media', author: 'Unknown', timestamp: 'N/A', seconds: 0, views: 0, ago: 'N/A', thumb: directMinato.thumb || '' };
+      }
 
       if (video.seconds && video.seconds > 3600) {
         return reply('❌ Audio 1 ghante se lamba hai — support nahi.');
@@ -270,14 +356,23 @@ cmd(
           : reply(captionMusic(video))
       ).catch(() => {});
 
-      // Backend se Ominisave MP3 v2 API hit karke direct downloadLink lo
+      // Chain: Ominisave -> Minato -> btch (koi aik chale to audio mil jaye)
       let apiRes;
-      try {
-        apiRes = await fetchOminisaveAudio(video.url);
-      } catch (apiErr) {
-        console.warn('[play2] Ominisave error, trying btch fallback:', apiErr.message);
-        apiRes = await btchFallback(video.url, 'audio');
-        if (!apiRes?.downloadUrl) throw apiErr;
+      if (directMinato) {
+        apiRes = directMinato;
+      } else {
+        try {
+          apiRes = await fetchOminisaveAudio(video.url);
+        } catch (apiErr) {
+          console.warn('[play2] Ominisave error, trying Minato fallback:', apiErr.message);
+          try {
+            apiRes = await fetchMinatoAudio(video.url);
+          } catch (minatoErr) {
+            console.warn('[play2] Minato error, trying btch fallback:', minatoErr.message);
+            apiRes = await btchFallback(video.url, 'audio');
+            if (!apiRes?.downloadUrl) throw apiErr;
+          }
+        }
       }
 
       const buf = await downloadDirectBuffer(apiRes.downloadUrl, 200 * 1024 * 1024);
@@ -302,3 +397,5 @@ cmd(
     }
   }
 );
+
+module.exports = { fetchMinatoAudio, fetchMinatoVideo, fetchMinatoAudioByQuery, fetchMinatoVideoByQuery, findVideo };
