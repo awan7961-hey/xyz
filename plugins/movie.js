@@ -1,12 +1,11 @@
 /* ─────────────────────────────────────────────────────────────────────────────
- * plugins/movie.js — Movies, Series & Anime (search → details → download as DOCUMENT)
+ * plugins/movie.js — Movies & Series (search → details → download as DOCUMENT)
  * API: MovieBox (lib/movieApi.js) — movieboxapi.vercel.app + OmegaTech fallback,
  *      media through direct CDN (Referer) → proxy.cinemind.name.ng proxy-download → proxy stream.
  * Reply menus: global reply system (lib/replySession.js) — reply to any menu with a number.
  *
  *   .movie  <name>   (.mv .film)                 movies only
  *   .series <name>   (.tv .tvshow .webseries)    series only
- *   .anime  <name>                               anime (series + films)
  *   .trending [movies|series]  (.popular)        what is hot right now
  *   .mvinfo <subjectId>                          open a title by its id
  *   .movieapi                                    (owner) API / proxy / disk health check
@@ -184,7 +183,6 @@ function release() {
 const MODES = {
   movie:  { label: 'Movies', emoji: '🎬', types: [api.TYPE.MOVIE], other: api.TYPE.SERIES, otherCmd: 'series' },
   series: { label: 'Series', emoji: '📺', types: [api.TYPE.SERIES], other: api.TYPE.MOVIE, otherCmd: 'movie' },
-  anime:  { label: 'Anime', emoji: '🎌', types: null },
   all:    { label: 'Titles', emoji: '🔎', types: null },
 };
 
@@ -199,10 +197,6 @@ async function showResults(conn, m, ctx, { mode, query, page = 1, trendingType }
 
   let all = refine(res.items, trendingType !== undefined ? '' : query);
   if (trendingType) all = all.filter((x) => x.type === trendingType);
-  if (mode === 'anime') {
-    const anime = all.filter((x) => x.genres.some((g) => /anim/i.test(g)));
-    if (anime.length) all = anime;
-  }
   let items = M.types ? all.filter((x) => M.types.includes(x.type)) : all;
   const others = M.other ? all.filter((x) => x.type === M.other && x.score >= 40) : [];
 
@@ -569,7 +563,6 @@ const help = (p) => `🎬 *AWAN-MD Movie Hub*
 
 • *${p}movie <name>* — search movies
 • *${p}series <name>* — search TV / web series
-• *${p}anime <name>* — search anime
 • *${p}trending* [movies | series] — trending now
 • *${p}mvinfo <id>* — open a title by its id
 
@@ -592,7 +585,6 @@ function searchCmd(pattern, alias, mode, desc) {
 
 searchCmd('movie', ['mv', 'film', 'movies'], 'movie', 'Search & download movies (reply with numbers)');
 searchCmd('series', ['tv', 'tvshow', 'webseries', 'season'], 'series', 'Search & download TV / web series episode by episode');
-searchCmd('anime', ['animes'], 'anime', 'Search & download anime');
 
 cmd({ pattern: 'trending', alias: ['popular', 'trendingmovie'], desc: 'Trending movies & series', category: CAT, react: '🔥', filename: __filename }, async (conn, mek, m, ctx) => {
   const a = (ctx.q || '').toLowerCase();
