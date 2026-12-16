@@ -25,7 +25,7 @@ const path = require('path');
 const { cmd, onReply } = require('../cmd');
 const yts = require('yt-search');
 
-const CAT = 'movie';
+const CAT = 'movies';
 const FOOTER = '> 𝐏σєωяє∂ 𝐁у 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌹';
 const FZ_API = 'https://api.omegatech.app/api/movie/Fzmovie';
 const MAX_DOC_BYTES = 2 * 1024 * 1024 * 1024; // WhatsApp 2 GB document limit

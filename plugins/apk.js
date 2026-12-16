@@ -9,7 +9,7 @@ cmd({
   alias:    ["app", "playstore", "application", "aptoide"],
   react:    "📲",
   desc:     "Download Android APK via Aptoide",
-  category: "download",
+  category: 'downloader',
   use:      ".apk <app_name>",
   filename: __filename
 }, async (conn, mek, m, { from, reply, q, text, args, command, usage }) => {

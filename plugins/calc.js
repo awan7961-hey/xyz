@@ -12,7 +12,7 @@ cmd({
     pattern: 'calculator',
     alias: ['calc', 'scientificcalc', 'dotcalculator'],
     desc: 'Open AWAN-MD scientific calculator',
-    category: 'utility',
+    category: 'utils',
     react: '🧮',
     filename: __filename
 }, async (conn, mek, m, { from, reply }) => {
