@@ -11,21 +11,11 @@ const BOT_NAME = config?.botName || '𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌷';
 const OWNER_NAME = config?.ownerName || '𝐙αнι∂ 𝐓є¢н𝐗';
 const WEB_URL = 'https://awan-md.vercel.app';
 const CHANNEL_URL = 'https://whatsapp.com/channel/0029Vb8NgQZ9hXFEVC0an42D';
-const DEFAULT_SERVER_LIMIT = 50;
-
-// All servers from links.json (names shown as Server 1, Server 2... without exposing URLs)
-const ALL_SERVERS = [
-  { id: 'srv1', label: 'Server 1', url: 'https://awan-9f130c0006ac.herokuapp.com/', limit: 50 },
-  { id: 'srv2', label: 'Server 2', url: 'https://awan3-1b8ca8c98b9e.herokuapp.com/', limit: 50 },
-  { id: 'srv3', label: 'Server 3', url: 'https://awan4-15c53bb07640.herokuapp.com/', limit: 50 },
-  { id: 'srv4', label: 'Server 4', url: 'https://awqn5-666db32d64db.herokuapp.com/', limit: 50 },
-];
-
-// Pairing requests go ONLY randomly to these two servers
-const PAIR_ONLY_SERVERS = [
-  { id: 'srv3', label: 'Server 3', url: 'https://awan4-15c53bb07640.herokuapp.com/' },
-  { id: 'srv4', label: 'Server 4', url: 'https://awqn5-666db32d64db.herokuapp.com/' },
-];
+// Server lists ab lib/serverlink.js me hain (EK HI JAGAH) — yahan kuch nahi
+// badlo. Server add/change karna ho to sirf lib/serverlink.js me karo.
+// ALL_SERVERS = saare servers (status dikhane ke liye), PAIR_ONLY_SERVERS =
+// sirf wo servers jin par .pair jata hai (srv3 + srv4).
+const { SERVERS: ALL_SERVERS, PAIR_ONLY_SERVERS, DEFAULT_SERVER_LIMIT } = require('../lib/serverlink');
 
 const pendingPairUsers = new Map();
 
