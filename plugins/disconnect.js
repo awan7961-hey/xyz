@@ -12,8 +12,12 @@
 const axios = require('axios');
 const { cmd } = require('../cmd');
 const config = require('../config');
-const { sessions } = require('../lib/supabase');
+// [SPR-FIX 2026-12-16] `sessions` top-level par NAHI — lib/supabase.js ka
+// `sessions` export circular cycle ke dauran undefined hota hai (.spr wala
+// hi bug); handler ke andar step 2 se pehle lazy require karte hain.
 const connection = require('../lib/connection');
+
+console.log('[SPR-FIX] disconnect.js loaded — sessions lazy-resolve (2026-12-16)');
 
 const REMOTE_TIMEOUT_MS = 5000;
 
@@ -116,6 +120,13 @@ cmd({
   }
 
   // 2. Target kahan hai? _debugUsers se server nikalo.
+  // [SPR-FIX 2026-12-16] sessions yahan lazy — top-level destructure
+  // circular cycle me undefined pakarta tha (.spr wala hi bug). Step 1
+  // (local drop) ko sessions nahi chahiye, is liye guard yahin lagaya.
+  const { sessions } = require('../lib/supabase');
+  if (!sessions || typeof sessions._debugUsers !== 'function' || typeof sessions._debugServers !== 'function') {
+    return reply('❌ Sessions abhi tayyar nahi — lib/supabase.js ka `sessions` export nahi mila. Bot restart karo, phir dobara try karo.');
+  }
   let dbg;
   try { dbg = await sessions._debugUsers(); }
   catch (e) { return reply('❌ Users parhne me masla aaya: ' + (e && e.message ? e.message : 'unknown')); }

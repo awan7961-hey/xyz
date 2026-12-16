@@ -8,7 +8,14 @@
 'use strict';
 
 const { cmd } = require('../cmd');
-const { sessions } = require('../lib/supabase');
+
+// [SPR-FIX 2026-12-16] `sessions` top-level par destructured NAHI karte.
+// lib/supabase.js `module.exports.sessions` aakhir me (line 2266) set karta
+// hai, lekin plugins cmd.js loadPlugins() se circular cycle (supabase ->
+// connection -> cmd -> plugins) ke dauran load hote hain — us waqt `sessions`
+// undefined hota hai, aur .spr "Cannot read properties of undefined
+// (reading '_debugServers')" deta tha. Is liye handler ke andar lazy require.
+console.log('[SPR-FIX] supervisor.js loaded — sessions lazy-resolve (2026-12-16)');
 
 // lib/supabase.js ALIVE_MS (45s) jaisa hi rule — dhadkan 45s se purani to dead.
 const ALIVE_MS = 45 * 1000;
@@ -59,6 +66,12 @@ cmd({
   filename: __filename,
 }, async (conn, mek, m, ctx) => {
   try {
+    // [SPR-FIX] lazy — require cache wahi object deta hai; handler chalte
+    // waqt lib/supabase.js poora load ho chuka hota hai, `sessions` mil jata hai.
+    const { sessions } = require('../lib/supabase');
+    if (!sessions || typeof sessions._debugServers !== 'function') {
+      return ctx.reply('❌ Sessions abhi tayyar nahi — lib/supabase.js ka `sessions` export nahi mila. Bot restart karo, phir dobara try karo.');
+    }
     const dbg = await sessions._debugServers();
     return ctx.reply(buildReply(dbg, Date.now()));
   } catch (e) {

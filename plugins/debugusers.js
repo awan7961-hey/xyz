@@ -7,7 +7,12 @@
 'use strict';
 
 const { cmd } = require('../cmd');
-const { sessions } = require('../lib/supabase');
+
+// [SPR-FIX 2026-12-16] `sessions` top-level par destructured NAHI karte —
+// lib/supabase.js `module.exports.sessions` aakhir me set karta hai, lekin
+// plugins circular cycle ke dauran load hote hain, us waqt `sessions`
+// undefined hota hai (.spr wala hi bug). Handler ke andar lazy require.
+console.log('[SPR-FIX] debugusers.js loaded — sessions lazy-resolve (2026-12-16)');
 
 cmd({
   pattern: 'debugusers',
@@ -17,6 +22,12 @@ cmd({
   devOnly: true,
   filename: __filename,
 }, async (conn, mek, m, ctx) => {
+  // [SPR-FIX 2026-12-16] sessions yahan lazy — top-level destructure
+  // circular cycle me undefined pakarta tha (.spr wala hi bug).
+  const { sessions } = require('../lib/supabase');
+  if (!sessions || typeof sessions._debugUsers !== 'function') {
+    return ctx.reply('❌ Sessions abhi tayyar nahi — lib/supabase.js ka `sessions` export nahi mila. Bot restart karo, phir dobara try karo.');
+  }
   const dbg = await sessions._debugUsers();
   if (!dbg.users.length) return ctx.reply('🔍 Koi linked number nahi mila.');
   const lines = dbg.users.map((u, i) => {
