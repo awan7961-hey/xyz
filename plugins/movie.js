@@ -43,6 +43,7 @@ const { onReply } = require('../cmd');
 const CAT = 'movies';
 const FOOTER = () => process.env.BOT_FOOTER || '𝐏σєωяє∂ 𝐁у 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌷';
 const fs = require('fs');
+console.log('[MOVIE-DL-FIX] movie.js loaded — refresh tries OmegaTech first (2026-12-16)');
 const MAX_DOC_BYTES = (Number(process.env.MOVIE_MAX_DOC_MB) || 2048) * 1024 * 1024;
 const SEND_SUBS = !/^(0|false|off|no)$/i.test(String(process.env.MOVIE_SEND_SUBS || 'true'));
 const MAX_PARALLEL = Math.max(1, Number(process.env.MOVIE_MAX_PARALLEL) || 2);
@@ -354,6 +355,25 @@ function progressText(head, p) {
   return `📥 *Downloading…*\n${head}\n\n${bar} ${pct}%\n${fmtBytes(p.done) || '0 MB'} / ${fmtBytes(p.total) || '?'} · ⚡ ${(p.speed / 1048576).toFixed(1)} MB/s${eta ? ` · ⏳ ${eta}` : ''}`;
 }
 
+/**
+ * [MOVIE-DL-FIX 2026-12-16] Refresh for downloadToFile: called when every url of the
+ * chosen MovieBox file failed to probe (direct CDN 426, cinemind proxy 502).
+ * Tries OmegaTech's proxy first (proxy.omegatech.app — different host, proven 206
+ * with real mp4 bytes), same quality preferred; only then fresh MovieBox links.
+ * Returns the replacement file, or null when neither source has one.
+ */
+async function refreshDownloadFile(file, detail, lang, season = 0, episode = 0) {
+  const id = lang?.id || detail.id;
+  const detailPath = lang?.detailPath || detail.detailPath;
+  try {
+    const o = await api.omegaSources(id, detailPath, season, episode);
+    const f = o.mp4.find((x) => x.height === file.height) || o.mp4[o.mp4.length - 1];
+    if (f) { console.log('[MOVIE-DL-FIX] refresh → OmegaTech file', f.quality, f.source); return f; }
+  } catch (e) { console.log('[MOVIE-DL-FIX] refresh: OmegaTech failed:', e.message); }
+  const src = await api.sources(id, detailPath, season, episode, { fresh: true });
+  return src.mp4.find((f) => f.height === file.height) || null;
+}
+
 /** Download to disk → upload as a WhatsApp document → delete (or send links if too big / failed) */
 async function deliver(conn, m, ctx, job) {
   const { file, detail, lang } = job;
@@ -383,11 +403,9 @@ async function deliver(conn, m, ctx, job) {
         lastEdit = Date.now();
         edit(progressText(head, p));
       },
-      // signed links expire → fetch fresh ones once if every url failed
-      refresh: async () => {
-        const src = await api.sources(lang?.id || detail.id, lang?.detailPath || detail.detailPath, job.season || 0, job.episode || 0, { fresh: true });
-        return src.mp4.find((f) => f.height === file.height) || null;
-      },
+      // signed links expire / MovieBox urls dead → refreshDownloadFile tries
+      // OmegaTech's proxy first, then fresh MovieBox links (see above)
+      refresh: () => refreshDownloadFile(file, detail, lang, job.season || 0, job.episode || 0),
     });
     if (dl.size > MAX_DOC_BYTES) {
       await edit(linkMsg(`⚠️ This file is ${fmtBytes(dl.size)} — too large for WhatsApp. Use the link:`));
@@ -624,4 +642,4 @@ cmd({ pattern: 'movieapi', alias: ['mvkey', 'moviehealth'], desc: 'Movie API / p
 // remove leftovers from crashes/restarts (files older than 6 h)
 api.cleanupTmp().catch(() => {});
 
-module.exports = { relevance, refine, norm, cleanTitle };
+module.exports = { relevance, refine, norm, cleanTitle, refreshDownloadFile };
