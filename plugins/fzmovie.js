@@ -3,12 +3,29 @@
 //   Search (live-verified 2026-12-05 by Zahid, re-checked 2026-12-15):
 //     GET ?action=search&q=<name>&quality=hd&searchby=Name&category=All
 //     -> { success, data: { query, count, results: [{ title, path, url, poster }] } }
-//   NOTE (2026-12-15 17:47 PKT): the whole api.omegatech.app host returns
-//   HTTP 503 "This service has been suspended by its owner" — the download
-//   / info actions could NOT be probed live. They are implemented from the
-//   search shape + tolerant parsing (action=download / action=info with
-//   url=<movie page>), and the code degrades gracefully to the movie page
-//   link when the API gives no file. Re-test live once the host is back.
+//   STATUS 2026-12-16: the MOVIE search is DOWN — every param variant
+//   returns HTTP 500 "search failed", and action=download/detail also 500
+//   "detail failed", because fzmovies.live itself is DOWN (Cloudflare 502,
+//   verified by browser + curl on 2026-12-16; fzmovies.net is redirect
+//   spam). The code keeps the movie flow and reports the outage honestly;
+//   it works again when the site returns. The SERIES side WORKS:
+//     Fzmovie-series ?action=search&q=<name>&ftype=2
+//     -> { success, data: { query, count, results: [{ title, path, url }], engine: 'fallback', base: 'https://fztvseries.ng' } }
+//     Fzmovie-series ?action=detail&url=<series page>
+//     -> { success, data: { title, path, url, poster, seasons: [], episodeCount: 0 } }
+//   (detail gives NO episode list and NO fileid; action=download needs a
+//   wideshares fileid the API never exposes, so series download is NOT
+//   possible through the API — episodes live on the series page as links
+//   to external file hosts. fztvseries.ng itself was explored 2026-12-16:
+//   nav Home / Movie / Tv Series / Nollywood; sidebar categories 18+ Movies,
+//   Amine, Chinese Drama, Error, india, Korean Drama, Movie, Nollywood,
+//   Thai Drama, Tv Series, Uncategorized; homepage sections "Top 6 Trending
+//   Series", "New Tv Series / Nollywood / Movies / Korean / Chinese / Thai /
+//   18+ Upload"; search https://fztvseries.ng/?s=<query>; movie page has
+//   ONE DOWNLOAD button (no quality choice) → external host (e.g.
+//   DownloadWella, "Create download link"); series page lists per-episode
+//   links → external hosts (e.g. WebLoaded), quality baked into the file
+//   name. No account needed. Top/trending via site scrape is a later step.)
 //   Trailer uses yt-search (repo dependency) — independent of the API.
 // Flow (same reply system as plugins/movie.js — lib reply sessions):
 //   .fzmovie <name> [--quality hd|480p|720p|1080p] [--category <name>]
@@ -28,6 +45,7 @@ const yts = require('yt-search');
 const CAT = 'movies';
 const FOOTER = '> 𝐏σєωяє∂ 𝐁у 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌹';
 const FZ_API = 'https://api.omegatech.app/api/movie/Fzmovie';
+const FZ_SERIES_API = 'https://api.omegatech.app/api/movie/Fzmovie-series';
 const MAX_DOC_BYTES = 2 * 1024 * 1024 * 1024; // WhatsApp 2 GB document limit
 const MAX_TRAILER_BYTES = 60 * 1024 * 1024;
 
@@ -50,10 +68,14 @@ async function fzSearch(query, { quality = 'hd', category = 'All' } = {}) {
     }));
   } catch (e) {
     if (e.response?.status === 503) throw new Error('FZ Movie service is currently suspended. Please try again later.');
+    if (e.response?.status === 500) throw new Error('FZ Movies site is down right now (fzmovies.live is not loading), so movie search is unavailable. Try .fzseries for TV series instead.');
     throw new Error(`FZ Movie search failed (${e.response?.status || e.message})`);
   }
   if (typeof data === 'string' || !data) throw new Error('FZ Movie service returned an invalid response. Please try again later.');
-  if (!data.success) throw new Error(data?.error || data?.message || 'FZ Movie search failed');
+  if (!data.success) {
+    if (data?.error === 'search failed') throw new Error('FZ Movies site is down right now (fzmovies.live is not loading), so movie search is unavailable. Try .fzseries for TV series instead.');
+    throw new Error(data?.error || data?.message || 'FZ Movie search failed');
+  }
   const results = data?.data?.results || data?.results || [];
   return results.map((r) => ({
     title: r.title || 'Unknown',
@@ -61,6 +83,48 @@ async function fzSearch(query, { quality = 'hd', category = 'All' } = {}) {
     url: r.url || '',
     poster: r.poster || '',
   })).filter((r) => r.url);
+}
+
+// ─── FZ Series API (WORKING, probed live 2026-12-16) ─────────────────────
+/** Search TV series. Returns [{ title, path, url }] (no poster in search). */
+async function fzSeriesSearch(query) {
+  let data;
+  try {
+    ({ data } = await axios.get(FZ_SERIES_API, {
+      params: { action: 'search', q: query, ftype: 2 },
+      timeout: 30000,
+    }));
+  } catch (e) {
+    throw new Error(`FZ Series search failed (${e.response?.status || e.message})`);
+  }
+  if (typeof data === 'string' || !data) throw new Error('FZ Series service returned an invalid response. Please try again later.');
+  if (!data.success) throw new Error(data?.error || data?.message || 'FZ Series search failed');
+  const results = data?.data?.results || data?.results || [];
+  return results.map((r) => ({
+    title: r.title || 'Unknown',
+    path: r.path || '',
+    url: r.url || '',
+    poster: r.poster || '',
+  })).filter((r) => r.url);
+}
+
+/** Series details (title, poster, page URL). NOTE: the API returns
+ *  seasons: [] and episodeCount: 0 — no episode list, no fileid, so no
+ *  direct episode download through the API. Episodes are linked from
+ *  the series page on fztvseries.ng to external file hosts. */
+async function fzSeriesDetail(pageUrl) {
+  let data;
+  try {
+    ({ data } = await axios.get(FZ_SERIES_API, {
+      params: { action: 'detail', url: pageUrl },
+      timeout: 30000,
+    }));
+  } catch (e) {
+    throw new Error(`FZ Series details failed (${e.response?.status || e.message})`);
+  }
+  if (typeof data === 'string' || !data?.success || !data.data) throw new Error(data?.error || 'FZ Series details failed');
+  const d = data.data;
+  return { title: d.title || 'Unknown', path: d.path || '', url: d.url || pageUrl, poster: d.poster || '' };
 }
 
 // Download links for one movie page. Tolerant parse — the action/shape
@@ -179,6 +243,45 @@ async function sendTrailer(conn, m, ctx, item) {
   }
 }
 
+// ─── Series screens ──────────────────────────────────────────────────────
+async function showSeriesResults(conn, m, ctx, { query }) {
+  const results = await fzSeriesSearch(query);
+  if (!results.length) return ctx.reply(`❌ No series found for *"${query}"*. Try another name.`);
+  const rows = results.map((r, i) => `*${i + 1}.* 📺 ${r.title}`);
+  const text = `📺 *FZ TV Series — "${query}"*\n📄 ${results.length} result${results.length > 1 ? 's' : ''} · fztvseries.ng\n\n${rows.join('\n')}\n\n💬 *Reply with a number* to open it.\n\n${FOOTER}`;
+  await ctx.sendMenu({ text }, 'fzseries:list', { results, query });
+}
+
+async function showSeriesDetails(conn, m, ctx, item) {
+  let detail = item;
+  try { detail = await fzSeriesDetail(item.url); } catch { /* search data is enough */ }
+  const L = [`📺 *${detail.title}*`, '', `🔗 *Series page:* ${detail.url}`, '', '📥 Episodes are listed on the series page (per-episode links to file hosts — the API gives no direct episode files).', '', '*Reply with a number:*', '*1.* 🖼 Poster'];
+  const caption = L.join('\n') + `\n\n${FOOTER}`;
+  try {
+    if (!detail.poster) throw new Error('no poster');
+    await ctx.sendMenu({ image: { url: detail.poster }, caption }, 'fzseries:detail', { item: detail });
+  } catch {
+    await ctx.sendMenu({ text: caption }, 'fzseries:detail', { item: detail });
+  }
+}
+
+onReply('fzseries:list', async (conn, mek, m, ctx, sel) => {
+  const item = sel.num && sel.data.results[sel.num - 1];
+  if (!item) { await ctx.reply(`⚠️ Reply with a number from 1 to ${sel.data.results.length}.`); return false; }
+  return showSeriesDetails(conn, m, ctx, item);
+});
+
+onReply('fzseries:detail', async (conn, mek, m, ctx, sel) => {
+  const { item } = sel.data;
+  if (sel.num === 1) {
+    if (!item.poster) return ctx.reply('🖼 No poster available.');
+    await conn.sendMessage(ctx.from, { image: { url: item.poster }, caption: `🖼 *${item.title}* — Poster` }, { quoted: m }).catch(() => ctx.reply(item.poster));
+    return;
+  }
+  await ctx.reply('⚠️ Reply 1 for the poster.');
+  return false;
+});
+
 // ─── Reply handlers ────────────────────────────────────────────────────────
 onReply('fzmovie:list', async (conn, mek, m, ctx, sel) => {
   const item = sel.num && sel.data.results[sel.num - 1];
@@ -223,12 +326,33 @@ cmd(
   async (conn, mek, m, ctx) => {
     const q = (ctx.q || '').trim();
     if (!q) {
-      return ctx.reply(`🎬 *FZ Movies*\n\n• *.fzmovie <name>* — search a movie\n• *.fzmovie <name> --quality 720p* — filter quality (hd / 480p / 720p / 1080p)\n• *.fzmovie <name> --category Bollywood* — filter category\n• *.fzinfo <movie page url>* — open details directly\n\n*How it works:* reply to the bot's message with a number.\nResults → details (poster) → 1 Download · 2 Trailer · 3 Poster.\n\n${FOOTER}`);
+      return ctx.reply(`🎬 *FZ Movies*\n\n• *.fzmovie <name>* — search a movie\n• *.fzmovie <name> --quality 720p* — filter quality (hd / 480p / 720p / 1080p)\n• *.fzmovie <name> --category Bollywood* — filter category\n• *.fzinfo <movie page url>* — open details directly\n• *.fzseries <name>* — search TV series (working now)\n\n*How it works:* reply to the bot's message with a number.\nResults → details (poster) → 1 Download · 2 Trailer · 3 Poster.\n\n${FOOTER}`);
     }
     const { query, quality, category } = parseFlags(q);
     if (!query) return ctx.reply('❌ Please give a movie name. Example: .fzmovie Hulk');
     try {
       await showResults(conn, m, ctx, { query: query.slice(0, 80), quality, category });
+    } catch (e) {
+      await ctx.reply(`❌ ${e.message}`);
+      return false;
+    }
+  }
+);
+
+cmd(
+  {
+    pattern: 'fzseries',
+    desc: 'Search TV series from FZ TV Series',
+    category: CAT,
+    filename: __filename,
+  },
+  async (conn, mek, m, ctx) => {
+    const q = (ctx.q || '').trim();
+    if (!q) {
+      return ctx.reply(`📺 *FZ TV Series*\n\n• *.fzseries <name>* — search a TV series\n\n*How it works:* reply to the bot's message with a number.\nResults → details (poster + series page link). Episodes are\nlisted on the series page itself (per-episode file-host links).\n\n${FOOTER}`);
+    }
+    try {
+      await showSeriesResults(conn, m, ctx, { query: q.slice(0, 80) });
     } catch (e) {
       await ctx.reply(`❌ ${e.message}`);
       return false;
@@ -255,4 +379,4 @@ cmd(
   }
 );
 
-module.exports = { fzSearch, fzFiles, parseFlags };
+module.exports = { fzSearch, fzFiles, parseFlags, fzSeriesSearch, fzSeriesDetail };
