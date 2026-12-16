@@ -192,7 +192,7 @@ cmd({
 
 cmd({
     pattern: 'wallpaper',
-    alias: ['wall', 'setwallpaper', 'chatwallpaper'],
+    alias: ['setwallpaper', 'chatwallpaper'],
     desc: 'Set custom wallpaper for everyone',
     category: 'group',
     groupOnly: true,

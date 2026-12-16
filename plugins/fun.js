@@ -40,7 +40,6 @@ const DARES = [
   'Group me 3 baar "Main sab se acha hoon" likho 😎',
   'Apni sab se ajeeb voice me "Salam" ka voice note bhejo 🗣️',
   'Kisi ek ko bina wajah "I love you" (dost wala) likh kar bhejo 🥰',
-  'Apne phone ki wallpaper screenshot group me bhejo 📱',
   'Agle 5 minute apni first language ke bajaye sirf English me baat karo 🇬🇧',
   '10 push-ups karo aur video/proof bhejo 💪',
   'Apne sab se pehle wale message ko screenshot karke share karo 😂',

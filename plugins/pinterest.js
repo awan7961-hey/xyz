@@ -33,7 +33,7 @@ const CATEGORIES = {
   poetryimg: ['urdu poetry aesthetic images', '2 line urdu poetry dp', 'deep urdu poetry photo pinterest', 'aesthetic poetry background', 'sad poetry status photo'],
   dressimg: ['eid dress design aesthetic', 'kurti design for girls pinterest', 'lawn suit neck design 2026', 'stylish bridal dress design', 'men kurta pajama design'],
   urduquote: ['urdu quotes aesthetic pinterest', 'deep islamic quotes urdu', 'attitude quotes in urdu background', 'motivational urdu quotes photo', 'life lesson urdu quotes'],
-  wallpaper: ['4k phone wallpaper aesthetic', 'dark nature wallpaper 4k', 'anime wallpaper 4k pinterest', 'aesthetic minimalist wallpaper', 'car wallpaper 4k phone'],
+  'wallpaper search': ['4k phone wallpaper aesthetic', 'dark nature wallpaper 4k', 'anime wallpaper 4k pinterest', 'aesthetic minimalist wallpaper', 'car wallpaper 4k phone'],
   background: ['aesthetic background HD pinterest', 'editing background HD', 'dark aesthetic background photo', 'poster background design HD', 'banner background aesthetic'],
 };
 
