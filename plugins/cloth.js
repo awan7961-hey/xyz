@@ -10,6 +10,15 @@
  *   .clothchange <outfit>     — reply to a photo (change the outfit)
  *   .clothstatus <taskId>     — check a running job
  *
+ * Every legitimate DeepfakeMaker action value has a command or alias here:
+ *   faceswap family  -> .faceswap (.fswap, .swap, .faceswaphd, .faceswap_hd)
+ *   video family     -> .videoswap (.vswap, .faceswapvideo)
+ *   clothes family   -> .clothchange (.clotheschange, .clothes)
+ *   status / help    -> .clothstatus / .cloth (menu)
+ * NOT mapped (name already taken in the bot): .video is the YouTube
+ * downloader (plugins/playvideo.js), .cloth is this menu, .remove is the
+ * group member remove (plugins/group.js).
+ *
  * Flow: a replied photo/video is uploaded first (plugins/files-to-url.js —
  * the .url uploader: Catbox -> Pone.rs -> Pomf -> Zukox -> file.io) to get a
  * temp public URL, which goes into the DeepfakeMaker endpoint. The API
@@ -144,6 +153,7 @@ cmd({
     `  Change the outfit. Example: .clothchange red dress\n` +
     `  Or: .clothchange <photo-url> red dress\n\n` +
     `• *.clothstatus <taskId>* — check a running job\n\n` +
+    `Aliases: .fswap .swap .faceswaphd .faceswap_hd .vswap .faceswapvideo .clotheschange .clothes\n\n` +
     `Reply to a photo/video and the bot uploads it first, then sends the result back here.`
   );
 });
@@ -152,7 +162,7 @@ cmd({
 
 cmd({
   pattern: 'faceswap',
-  alias: ['fswap'],
+  alias: ['fswap', 'swap', 'faceswaphd', 'faceswap_hd'],
   desc: 'Swap a face onto a photo (reply to the photo + face image URL)',
   category: 'ai',
   filename: __filename,
@@ -182,7 +192,7 @@ cmd({
 
 cmd({
   pattern: 'videoswap',
-  alias: ['vswap'],
+  alias: ['vswap', 'faceswapvideo'],
   desc: 'Swap a face onto a video (reply to the video + face image URL)',
   category: 'ai',
   filename: __filename,
@@ -212,7 +222,7 @@ cmd({
 
 cmd({
   pattern: 'clothchange',
-  alias: ['clotheschange'],
+  alias: ['clotheschange', 'clothes'],
   desc: 'Change the outfit in a photo (reply to the photo + outfit)',
   category: 'ai',
   filename: __filename,
