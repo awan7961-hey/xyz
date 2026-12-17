@@ -2,7 +2,14 @@
  * plugins/movie.js — Movies & Series (search → details → download as DOCUMENT)
  * API: MovieBox (lib/movieApi.js) — movieboxapi.vercel.app + OmegaTech fallback
  *      + LUMINA/Zukox (no key) — media through direct CDN (Referer) →
- *      proxy.cinemind.name.ng → proxy.omegatech.app (Omega proxy).
+ *      proxy.cinemind.name.ng → proxy.omegatech.app (Omega proxy) →
+ *      XCASPER bff/stream (Range OK, 480p free cap) → CINE download
+ *      (no key, no Range, size estimated). XCASPER and CINE serve the bytes
+ *      themselves, so the bot downloads from them directly — no Omega or
+ *      cinemind proxy is involved on those paths. The MovieBox CDN blocks
+ *      datacenter IPs (426/429), so a plain direct download from the bot's
+ *      server is impossible — that is why the chain needs these independent
+ *      sources instead of one proxy.
  * Reply menus: global reply system (lib/replySession.js) — reply to any menu with a number.
  * Download (reply 1) NEVER sends a link — the file arrives as a document, or an
  * honest error with no link. Qualities over 3 GB are never listed.
@@ -22,7 +29,7 @@
  *
  *   Flow (all by REPLYING to the bot's message):
  *     results list → number → details card (poster + info)
- *       Movie : 1 Download · 2 Stream links · 3 Trailer · 4 Poster · 5 Cast
+ *       Movie : 1 Download · 2 Trailer · 3 Poster · 4 Cast
  *       Series: 1 Episodes · 2 Trailer · 3 Poster · 4 Cast
  *     Episodes: season → episode → quality → file is sent as a DOCUMENT
  *     After an episode: reply 1 for the next episode (same quality)
@@ -308,7 +315,7 @@ async function showDetails(conn, m, ctx, id, listItem) {
 
   const options = isSeries
     ? [['episodes', '📺 Seasons & episodes (download)'], ['trailer', '🎞 Trailer'], ['poster', '🖼 Poster'], ['cast', '👥 Cast & crew']]
-    : [['download', '📥 Download (choose quality) — sent as document'], ['stream', '▶️ Stream links'], ['trailer', '🎞 Trailer'], ['poster', '🖼 Poster'], ['cast', '👥 Cast & crew']];
+    : [['download', '📥 Download (choose quality) — sent as document'], ['trailer', '🎞 Trailer'], ['poster', '🖼 Poster'], ['cast', '👥 Cast & crew']];
   if (!d.trailer) options.splice(options.findIndex((o) => o[0] === 'trailer'), 1);
   L.push('', '*Reply with a number:*', ...options.map(([, label], i) => `*${i + 1}.* ${label}`));
   L.push(`\n🆔 ${d.id}`);
@@ -355,15 +362,7 @@ async function chooseQuality(conn, m, ctx, job) {
   }
   const what = `${job.detail.title}${job.season ? ` — ${epTag(job.season, job.episode)}` : ''}`;
 
-  if (job.action === 'stream') {
-    const rows = src.mp4.map((f) => `🎞 *${f.quality}*${f.size ? ` · ${fmtBytes(f.size)}` : ''}${f.codec ? ` · ${f.codec}` : ''}\n▶️ ${f.streamUrl}\n📥 ${f.downloadUrl}`);
-    if (!rows.length) return ctx.reply(`📭 No stream links available for *${what}*.`);
-    await ctx.reply(`▶️ *Stream / download links*\n🎬 ${what}\n\n${rows.join('\n\n')}\n\n_▶️ = play in browser / VLC / MX Player · 📥 = direct download. Links expire in a few hours._${foot()}`);
-    await react(conn, m, '✅');
-    return;
-  }
-
-  // [MOVIE-FIX 2026-12-17] Only qualities up to 1.5 GB are ever listed — bigger
+  // [MOVIE-FIX 2026-12-17] Only qualities up to 3 GB are ever listed — bigger
   // ones are hidden, never offered, never linked.
   const allFiles = src.mp4.map((f) => ({ ...f, subtitles: undefined }));
   const files = allFiles.filter((f) => !f.size || f.size <= SHOW_MAX_BYTES);
@@ -503,6 +502,18 @@ async function refreshDownloadFile(file, detail, lang, season = 0, episode = 0) 
       const f = l.mp4.find((x) => x.height === file.height) || l.mp4[l.mp4.length - 1];
       if (f) { console.log('[MOVIE-FIX] refresh → LUMINA file', f.quality, f.source); return f; }
     } catch (e) { console.log('[MOVIE-FIX] refresh: LUMINA failed:', e.message); }
+  }
+  try {
+    const x = await api.xcasperSources(id, detailPath, season, episode);
+    const f = x.mp4.find((y) => y.height === file.height) || x.mp4[x.mp4.length - 1];
+    if (f && (!f.size || f.size <= SHOW_MAX_BYTES)) { console.log('[MOVIE-FIX] refresh → XCASPER file', f.quality, f.source); return f; }
+  } catch (e) { console.log('[MOVIE-FIX] refresh: XCASPER failed:', e.message); }
+  if (detail?.title) {
+    try {
+      const c = await api.cineSources(detail.title, season, episode);
+      const f = c.mp4.find((y) => y.height === file.height) || c.mp4[c.mp4.length - 1];
+      if (f && (!f.size || f.size <= SHOW_MAX_BYTES)) { console.log('[MOVIE-FIX] refresh → CINE file', f.quality, f.source); return f; }
+    } catch (e) { console.log('[MOVIE-FIX] refresh: CINE failed:', e.message); }
   }
   const src = await api.sources(id, detailPath, season, episode, { fresh: true, title: detail?.title || '' });
   return src.mp4.find((f) => f.height === file.height) || null;
@@ -709,17 +720,18 @@ onReply('movie:detail', async (conn, mek, m, ctx, sel) => {
 
   switch (action) {
     case 'download': return chooseLanguage(conn, m, ctx, { action: 'download', detail });
-    case 'stream':   return chooseLanguage(conn, m, ctx, { action: 'stream', detail });
     case 'episodes': return seasonsMenu(ctx, detail);
     case 'trailer': {
       const t = detail.trailer;
       if (!t) return ctx.reply('🎞 No trailer available.');
       await react(conn, m, '🎞');
-      if (t.size && t.size > MAX_TRAILER_BYTES) return ctx.reply(`🎞 *${detail.title}* trailer:\n${t.url}`);
+      // [MOVIE-FIX 2026-12-17] No links are ever sent — if the trailer video
+      // cannot be sent, say so plainly instead of dropping a URL.
+      if (t.size && t.size > MAX_TRAILER_BYTES) return ctx.reply(`🎞 The trailer for *${detail.title}* is too large to send on WhatsApp.`);
       try {
         await conn.sendMessage(ctx.from, { video: { url: t.url }, mimetype: 'video/mp4', caption: `🎞 *${detail.title}* — Official Trailer${t.duration ? ` (${fmtDuration(t.duration)})` : ''}${foot()}` }, { quoted: m });
       } catch {
-        await ctx.reply(`🎞 *${detail.title}* trailer:\n${t.url}`);
+        await ctx.reply(`🎞 Trailer for *${detail.title}* could not be sent.`);
       }
       return react(conn, m, '✅');
     }
@@ -808,7 +820,7 @@ const help = (p) => `🎬 *AWAN-MD Movie Hub*
 • *${p}mvinfo <id>* — open a title by its id
 
 *How it works:* reply to the bot's message with a number.
-Results → details (poster, rating, languages) → download / stream / trailer / poster.
+Results → details (poster, rating, languages) → download / trailer / poster.
 Series → season → episode → language → quality → file arrives as a document.${foot()}`;
 
 function searchCmd(pattern, alias, mode, desc) {
@@ -859,6 +871,7 @@ cmd({ pattern: 'movieapi', alias: ['mvkey', 'moviehealth'], desc: 'Movie API / p
   const free = await api.freeDiskBytes(require('os').tmpdir());
   L.push('', `💾 Free disk: ${Number.isFinite(free) ? fmtBytes(free) : 'unknown'} · Proxy: ${api.PROXY_BASE}`);
   L.push(`📦 Show up to ${fmtBytes(SHOW_MAX_BYTES)} · Direct up to ${fmtBytes(DIRECT_MAX_BYTES)} · Parts ${fmtBytes(PART_BYTES)} (big files: ${fmtBytes(BIG_PART_BYTES)}) · Parallel downloads: ${MAX_PARALLEL}`);
+  L.push(`🔗 Sources: MovieBox · OmegaTech · LUMINA · XCASPER · CINE`);
   await ctx.reply(L.join('\n'));
 });
 
