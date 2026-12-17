@@ -1,8 +1,18 @@
 /* ─────────────────────────────────────────────────────────────────────────────
  * plugins/movie.js — Movies & Series (search → details → download as DOCUMENT)
- * API: MovieBox (lib/movieApi.js) — movieboxapi.vercel.app + OmegaTech fallback,
- *      media through direct CDN (Referer) → proxy.cinemind.name.ng proxy-download → proxy stream.
+ * API: MovieBox (lib/movieApi.js) — movieboxapi.vercel.app + OmegaTech fallback
+ *      + LUMINA/Zukox (no key) — media through direct CDN (Referer) →
+ *      proxy.cinemind.name.ng → proxy.omegatech.app (Omega proxy).
  * Reply menus: global reply system (lib/replySession.js) — reply to any menu with a number.
+ * Download (reply 1) NEVER sends a link — the file arrives as a document, or an
+ * honest error with no link. Qualities over 3 GB are never listed.
+ *   ≤700 MB → one document (direct download, parallel Range, disk-based).
+ *   700 MB–3 GB → compress (bounded ffmpeg re-encode, quality kept, only up
+ *   to 1.5 GB) if it finishes in time, then split into ~500 MB parts
+ *   (~1 GB parts for files over 1.5 GB — a 3 GB file goes as 3 parts) —
+ *   every part is a playable mp4 of its own. If compression times out, split only.
+ * Language menu is always shown (all available languages, Hindi/Urdu first);
+ * subtitles are never auto-sent — the user picks one from a menu instead.
  *
  *   .movie  <name>   (.mv .film)                 movies only
  *   .series <name>   (.tv .tvshow .webseries)    series only
@@ -19,13 +29,23 @@
  *
  *   Download: the bot downloads the file to a temp file on DISK with several parallel Range
  *   connections (fast, ~100 MB RAM even for 2 GB files), uploads it to WhatsApp as a document
- *   from that file, then deletes it. Files above MOVIE_MAX_DOC_MB are sent as links.
+ *   from that file, then deletes it. Big files are compressed and/or split into
+ *   ~500 MB parts on disk first (see header). Nothing is ever held in RAM.
+ *   At most 2 downloads run at once, every ffmpeg call has a kill timeout,
+ *   and every temp file is deleted in a finally block — a failed download,
+ *   a failed compress or a failed split can never crash the bot.
  *
  * Env (optional):
  *   MOVIE_MAX_DOC_MB       largest file sent as a document (default 2048 MB = WhatsApp's 2 GB limit; bigger → link)
+ *   MOVIE_SHOW_MAX_MB      largest quality listed in the menu (default 3072 MB = 3 GB; bigger → hidden)
+ *   MOVIE_DIRECT_MAX_MB    largest file sent as ONE document (default 700 MB; bigger → compress / split)
+ *   MOVIE_PART_MB          split-part size (default 500 MB)
+ *   MOVIE_BIG_PART_MB      split-part size for files over 1.5 GB (default 1024 MB — a 3 GB file → 3 parts)
+ *   MOVIE_BIG_SPLIT_MB     files over this size use big parts and skip compress (default 1536 MB)
+ *   MOVIE_COMPRESS_TIMEOUT_SEC  max seconds a compress may run (default 600; on timeout → split only)
  *   MOVIE_MAX_PARALLEL     simultaneous movie downloads per process (default 2)
  *   MOVIE_DL_CONNECTIONS   parallel connections per download (default 6)
- *   MOVIE_SEND_SUBS        send English subtitle (.srt) with the movie (default on, "false" = off)
+ *   MOVIE_SEND_SUBS        send subtitles automatically (default off — the user picks one from a menu instead; "true" = old behaviour)
  *   MOVIE_TMP_DIR          temp folder for downloads (default OS temp /awan-movie)
  *   MEDIA_PROXY_BASE_URL / PUBLIC_BASE_URL   media proxy (default https://proxy.cinemind.name.ng)
  *   MOVIE_URL_ORDER        e.g. "download,stream,direct" to prefer the proxy over the CDN
@@ -39,13 +59,26 @@ const axios = require('axios');
 const { cmd } = require('../cmd');
 const api = require('../lib/movieApi');
 const { onReply } = require('../cmd');
+const path = require('path');
+const { spawn } = require('child_process');
+let FFMPEG = 'ffmpeg';
+try { ({ FFMPEG } = require('../lib/downloader')); } catch { /* system ffmpeg */ }
 
 const CAT = 'movies';
 const FOOTER = () => process.env.BOT_FOOTER || '𝐏σєωяє∂ 𝐁у 𝐀ꪝ𝛂͜η̽ 𝐌ᴅ࿐🌷';
 const fs = require('fs');
 console.log('[MOVIE-DL-FIX] movie.js loaded — refresh tries OmegaTech first (2026-12-16)');
 const MAX_DOC_BYTES = (Number(process.env.MOVIE_MAX_DOC_MB) || 2048) * 1024 * 1024;
-const SEND_SUBS = !/^(0|false|off|no)$/i.test(String(process.env.MOVIE_SEND_SUBS || 'true'));
+/** [MOVIE-FIX 2026-12-17] Zahid's rules: menu shows up to 3 GB, ≤700 MB direct, parts of 500 MB (1 GB parts for files over 1.5 GB). */
+const SHOW_MAX_BYTES = (Number(process.env.MOVIE_SHOW_MAX_MB) || 3072) * 1024 * 1024;
+const DIRECT_MAX_BYTES = (Number(process.env.MOVIE_DIRECT_MAX_MB) || 700) * 1024 * 1024;
+const PART_BYTES = (Number(process.env.MOVIE_PART_MB) || 500) * 1024 * 1024;
+const BIG_PART_BYTES = (Number(process.env.MOVIE_BIG_PART_MB) || 1024) * 1024 * 1024;
+const BIG_SPLIT_BYTES = (Number(process.env.MOVIE_BIG_SPLIT_MB) || 1536) * 1024 * 1024;
+const COMPRESS_TIMEOUT_MS = (Number(process.env.MOVIE_COMPRESS_TIMEOUT_SEC) || 600) * 1000;
+const SPLIT_TIMEOUT_MS = 300_000;
+/** Subtitles are NEVER auto-sent now — the user picks one from a menu. Env can restore the old way. */
+const SEND_SUBS = /^(1|true|yes|on)$/i.test(String(process.env.MOVIE_SEND_SUBS || 'false'));
 const MAX_PARALLEL = Math.max(1, Number(process.env.MOVIE_MAX_PARALLEL) || 2);
 const MAX_TRAILER_BYTES = 60 * 1024 * 1024;
 
@@ -291,24 +324,31 @@ async function showDetails(conn, m, ctx, id, listItem) {
   await react(conn, m, '✅');
 }
 
-/** Languages menu (or skip straight to qualities when there is only one) */
+/** Languages menu — ALWAYS shown (Zahid: users are mostly from Pakistan, Hollywood movies are wanted in Hindi dub). Lists EVERY available language: Original first, then Hindi/Urdu dubs, then other audio dubs, then subtitled versions. When the metadata API lists no dub at all, one quick search looks for a separate Hindi-dubbed title (fail-soft). */
 async function chooseLanguage(conn, m, ctx, job) {
   const orig = { id: job.detail.id, detailPath: job.detail.detailPath, name: 'Original Audio', kind: 'audio', original: true, code: '' };
   const langs = job.detail.dubs.length ? job.detail.dubs.map((l) => ({ ...l, detailPath: l.detailPath || (l.id === job.detail.id ? job.detail.detailPath : '') })) : [orig];
   if (job.detail.dubs.length && !langs.some((l) => l.id === job.detail.id)) langs.unshift(orig);
-  const ordered = [...langs].sort((a, b) => (b.original - a.original) || (a.kind === b.kind ? 0 : a.kind === 'audio' ? -1 : 1));
-  if (ordered.length === 1) return chooseQuality(conn, m, ctx, { ...job, lang: ordered[0] });
-
+  if (!job.detail.dubs.length) {
+    try {
+      const r = await api.search(`${job.detail.title} hindi dubbed`, 1, 5, job.detail.type === api.TYPE.SERIES ? 'TV_SERIES' : 'MOVIES');
+      const hindi = (r.items || []).find((x) => x.id !== job.detail.id && /hindi/i.test(x.title || ''));
+      if (hindi) langs.push({ id: hindi.id, detailPath: hindi.detailPath || '', name: 'Hindi Dubbed', kind: 'audio', original: false, code: 'hi' });
+    } catch { /* no Hindi version found — menu still shows */ }
+  }
+  const isHiUr = (l) => /hindi|urdu|\bhi\b|\bur\b/i.test(`${l.name || ''} ${l.code || ''}`);
+  const ordered = [...langs].sort((a, b) => (b.original - a.original) || (isHiUr(b) - isHiUr(a)) || (a.kind === b.kind ? 0 : a.kind === 'audio' ? -1 : 1));
   const rows = ordered.map((l, i) => `*${i + 1}.* ${l.kind === 'audio' ? '🔊' : '💬'} ${l.name}${l.original ? ' ⭐' : ''}${l.kind === 'sub' ? ' _(subtitled video)_' : ''}`);
   const what = job.season ? `${job.detail.title} — ${epTag(job.season, job.episode)}` : job.detail.title;
-  const text = `🌐 *Choose language*\n🎬 ${what}\n\n${rows.join('\n')}\n\n💬 Reply with a number.${foot()}`;
+  const note = ordered.length === 1 ? '\n_No dubbed version found for this title._' : '';
+  const text = `🌐 *Choose language*\n🎬 ${what}\n\n${rows.join('\n')}${note}\n\n💬 Reply with a number.${foot()}`;
   await ctx.sendMenu({ text }, 'movie:lang', { ...job, langs: ordered });
 }
 
 /** Qualities menu for one language (and one episode for series) */
 async function chooseQuality(conn, m, ctx, job) {
   await react(conn, m, '⏳');
-  const src = await api.sources(job.lang.id, job.lang.detailPath || job.detail.detailPath, job.season || 0, job.episode || 0);
+  const src = await api.sources(job.lang.id, job.lang.detailPath || job.detail.detailPath, job.season || 0, job.episode || 0, { title: job.detail.title });
   if (!src.files.length) {
     const alt = job.lang.id !== job.detail.id ? ' Try another language.' : '';
     return ctx.reply(`📭 No files available for *${job.detail.title}*${job.season ? ` ${epTag(job.season, job.episode)}` : ''} in *${job.lang.name}*.${alt}`);
@@ -323,21 +363,26 @@ async function chooseQuality(conn, m, ctx, job) {
     return;
   }
 
-  const files = src.mp4.map((f) => ({ ...f, subtitles: undefined }));
+  // [MOVIE-FIX 2026-12-17] Only qualities up to 1.5 GB are ever listed — bigger
+  // ones are hidden, never offered, never linked.
+  const allFiles = src.mp4.map((f) => ({ ...f, subtitles: undefined }));
+  const files = allFiles.filter((f) => !f.size || f.size <= SHOW_MAX_BYTES);
+  const hidden = allFiles.length - files.length;
   const subtitle = pickSubtitle(src.subtitles);
   if (!files.length) {
-    return ctx.reply(`📭 No downloadable file for *${what}* (only VIP-locked qualities). Try another title.`);
+    return ctx.reply(`📭 No quality up to ${fmtBytes(SHOW_MAX_BYTES)} is available for *${what}* in *${job.lang.name}* — larger qualities are hidden because the bot cannot download them. Try another title.`);
   }
   // Remembered quality (next-episode flow): skip the menu
   if (job.preferHeight) {
     const pick = files.find((f) => f.height === job.preferHeight) || files.find((f) => f.height < job.preferHeight) || files[files.length - 1];
-    return deliver(conn, m, ctx, { ...job, file: pick, subtitle });
+    return deliver(conn, m, ctx, { ...job, file: pick, subtitle, subtitles: src.subtitles });
   }
-  if (files.length === 1) return deliver(conn, m, ctx, { ...job, file: files[0], subtitle });
+  if (files.length === 1) return deliver(conn, m, ctx, { ...job, file: files[0], subtitle, subtitles: src.subtitles });
 
-  const rows = files.map((f, i) => `*${i + 1}.* 🎞 *${f.quality}*${f.size ? ` · ${fmtBytes(f.size)}` : ''}${f.codec === 'hevc' ? ' · HEVC' : ''}${f.size > MAX_DOC_BYTES ? ' _(link only — too large)_' : ''}`);
-  const text = `📥 *Choose quality*\n🎬 ${what}\n🔊 ${job.lang.name}\n\n${rows.join('\n')}\n\n💬 Reply with a number. The file is sent as a document.${foot()}`;
-  await ctx.sendMenu({ text }, 'movie:quality', { ...job, files, subtitle });
+  const rows = files.map((f, i) => `*${i + 1}.* 🎞 *${f.quality}*${f.size ? ` · ${fmtBytes(f.size)}` : ''}${f.codec === 'hevc' ? ' · HEVC' : ''}`);
+  const hiddenNote = hidden ? `\n_(${hidden} larger ${hidden > 1 ? 'qualities are' : 'quality is'} hidden — the bot only downloads up to ${fmtBytes(SHOW_MAX_BYTES)}.)_` : '';
+  const text = `📥 *Choose quality*\n🎬 ${what}\n🔊 ${job.lang.name}\n\n${rows.join('\n')}${hiddenNote}\n\n💬 Reply with a number. The file is sent as a document.${foot()}`;
+  await ctx.sendMenu({ text }, 'movie:quality', { ...job, files, subtitle, subtitles: src.subtitles });
   await react(conn, m, '✅');
 }
 
@@ -356,6 +401,88 @@ function progressText(head, p) {
 }
 
 /**
+ * [MOVIE-FIX 2026-12-17] ffmpeg helpers — disk only, never RAM; every call has
+ * a kill timeout and -nostdin, so a stuck ffmpeg can never hang or crash the bot.
+ * All failures return ok:false instead of throwing.
+ */
+function runFfmpeg(args, timeoutMs) {
+  return new Promise((resolve) => {
+    let timer = null;
+    let stderr = '';
+    let done = false;
+    const finish = (ok) => { if (done) return; done = true; if (timer) clearTimeout(timer); resolve({ ok, stderr: stderr.slice(-2000) }); };
+    let child;
+    try {
+      child = spawn(FFMPEG, ['-hide_banner', '-nostdin', ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
+    } catch { return finish(false); }
+    timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* already dead */ } finish(false); }, timeoutMs);
+    child.stderr.on('data', (c) => { stderr += String(c); if (stderr.length > 8192) stderr = stderr.slice(-4096); });
+    child.on('error', () => finish(false));
+    child.on('close', (code) => finish(code === 0));
+  });
+}
+
+/** Duration in seconds via `ffmpeg -i` (no ffprobe binary in the repo). 0 when unknown. */
+async function getDuration(file) {
+  const { stderr } = await runFfmpeg(['-i', file], 30_000);
+  const m = /Duration:\s*(\d+):(\d+):([\d.]+)/.exec(stderr || '');
+  if (!m) return 0;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+}
+
+/**
+ * Compress a movie in place on disk (re-encode, same resolution, CRF 26,
+ * veryfast, audio 128k AAC) — size drops ~30–50% with the picture looking
+ * the same. Returns { ok, size } — ok:false on timeout/failure (caller falls
+ * back to splitting the original, never crashes).
+ */
+async function compressFile(input, output) {
+  const r = await runFfmpeg(['-y', '-i', input, '-map', '0', '-c:v', 'libx264', '-crf', '26', '-preset', 'veryfast', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', output], COMPRESS_TIMEOUT_MS);
+  if (!r.ok) return { ok: false, size: 0 };
+  try {
+    const size = (await fs.promises.stat(output)).size;
+    if (size < 1024) return { ok: false, size: 0 };
+    return { ok: true, size };
+  } catch { return { ok: false, size: 0 }; }
+}
+
+/**
+ * Split a downloaded mp4 into playable parts (ffmpeg -c copy, one
+ * run per part, sequential). Parts are ~PART_BYTES (500 MB), or ~BIG_PART_BYTES
+ * (1 GB) for files over BIG_SPLIT_BYTES — so a 3 GB file becomes 3 parts.
+ * Every part gets its own moov, so Part 2, Part 3… play on their own — a raw
+ * byte-cut would not. Returns [{ path, size }] or null when any part fails
+ * (caller deletes the partial parts).
+ */
+async function splitFile(input, totalSize, duration) {
+  if (!duration || duration <= 0) return null;
+  const partSize = totalSize > BIG_SPLIT_BYTES ? BIG_PART_BYTES : PART_BYTES;
+  const n = Math.max(2, Math.ceil(totalSize / partSize));
+  const partDur = duration / n;
+  const parts = [];
+  for (let i = 0; i < n; i++) {
+    const out = path.join(api.TMP_DIR, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-part${i + 1}.mp4`);
+    const start = i * partDur;
+    const len = i === n - 1 ? duration - start : partDur;
+    const r = await runFfmpeg(['-ss', String(start.toFixed(3)), '-t', String(len.toFixed(3)), '-i', input, '-map', '0', '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-y', out], SPLIT_TIMEOUT_MS);
+    if (!r.ok) {
+      for (const p of parts) await fs.promises.rm(p.path, { force: true }).catch(() => {});
+      return null;
+    }
+    try {
+      const size = (await fs.promises.stat(out)).size;
+      if (size < 1024) throw new Error('empty part');
+      parts.push({ path: out, size });
+    } catch {
+      for (const p of parts) await fs.promises.rm(p.path, { force: true }).catch(() => {});
+      await fs.promises.rm(out, { force: true }).catch(() => {});
+      return null;
+    }
+  }
+  return parts;
+}
+
+/**
  * [MOVIE-DL-FIX 2026-12-16] Refresh for downloadToFile: called when every url of the
  * chosen MovieBox file failed to probe (direct CDN 426, cinemind proxy 502).
  * Tries OmegaTech's proxy first (proxy.omegatech.app — different host, proven 206
@@ -370,21 +497,30 @@ async function refreshDownloadFile(file, detail, lang, season = 0, episode = 0) 
     const f = o.mp4.find((x) => x.height === file.height) || o.mp4[o.mp4.length - 1];
     if (f) { console.log('[MOVIE-DL-FIX] refresh → OmegaTech file', f.quality, f.source); return f; }
   } catch (e) { console.log('[MOVIE-DL-FIX] refresh: OmegaTech failed:', e.message); }
-  const src = await api.sources(id, detailPath, season, episode, { fresh: true });
+  if (!season && !episode) {
+    try {
+      const l = await api.luminaSources(id, detail?.title || '');
+      const f = l.mp4.find((x) => x.height === file.height) || l.mp4[l.mp4.length - 1];
+      if (f) { console.log('[MOVIE-FIX] refresh → LUMINA file', f.quality, f.source); return f; }
+    } catch (e) { console.log('[MOVIE-FIX] refresh: LUMINA failed:', e.message); }
+  }
+  const src = await api.sources(id, detailPath, season, episode, { fresh: true, title: detail?.title || '' });
   return src.mp4.find((f) => f.height === file.height) || null;
 }
 
-/** Download to disk → upload as a WhatsApp document → delete (or send links if too big / failed) */
+/** Download to disk → upload as a WhatsApp document → delete. NEVER sends a link. */
 async function deliver(conn, m, ctx, job) {
   const { file, detail, lang } = job;
   const tag = epTag(job.season, job.episode);
   const langTag = lang && !lang.original ? ` [${lang.name}]` : '';
-  const fileName = `${safeName(`${detail.title}${detail.year && !tag ? ` (${detail.year})` : ''}${tag ? ` ${tag}` : ''}${langTag} ${file.quality}`)}.mp4`;
+  const baseName = safeName(`${detail.title}${detail.year && !tag ? ` (${detail.year})` : ''}${tag ? ` ${tag}` : ''}${langTag} ${file.quality}`);
   const head = `🎬 *${detail.title}*${detail.year && !tag ? ` (${detail.year})` : ''}${tag ? ` — ${tag}` : ''}\n🎞 ${file.quality}${file.size ? ` · 📦 ${fmtBytes(file.size)}` : ''}${langTag ? ` · 🔊 ${lang.name}` : ''}`;
-  const linkMsg = (why) => `${head}\n\n${why}\n\n📥 *Download:* ${file.downloadUrl || file.directUrl}\n▶️ *Stream:* ${file.streamUrl}\n_Links expire in a few hours._${foot()}`;
+  // [MOVIE-FIX 2026-12-17] Download failures carry NO link — only an honest reason.
+  const failMsg = (why) => `${head}\n\n${why}${foot()}`;
+  const docCaption = (extra = '') => `✅ ${head}${extra}${detail.genres?.length ? `\n🏷 ${detail.genres.slice(0, 3).join(', ')}` : ''}${detail.rating ? ` · ⭐ ${detail.rating}` : ''}${foot()}`;
 
-  if (file.size && file.size > MAX_DOC_BYTES) {
-    await ctx.reply(linkMsg(`⚠️ This file is ${fmtBytes(file.size)} — larger than the WhatsApp limit (${fmtBytes(MAX_DOC_BYTES)}). Pick a lower quality or use the link:`));
+  if (file.size && file.size > SHOW_MAX_BYTES) {
+    await ctx.reply(failMsg(`⚠️ This quality is larger than ${fmtBytes(SHOW_MAX_BYTES)} — the bot does not offer it. Pick a lower quality.`));
     return afterEpisode(conn, m, ctx, job);
   }
 
@@ -395,6 +531,10 @@ async function deliver(conn, m, ctx, job) {
   await slot();
 
   let dl = null;
+  let sendPath = null;    // file actually uploaded (downloaded, or compressed)
+  let compPath = null;    // compressed file, while it exists
+  let partPaths = [];     // split parts still on disk
+  let sent = false;
   try {
     let lastEdit = 0;
     dl = await api.downloadToFile(file, {
@@ -404,39 +544,107 @@ async function deliver(conn, m, ctx, job) {
         edit(progressText(head, p));
       },
       // signed links expire / MovieBox urls dead → refreshDownloadFile tries
-      // OmegaTech's proxy first, then fresh MovieBox links (see above)
+      // OmegaTech's proxy, then LUMINA, then fresh MovieBox links (see above)
       refresh: () => refreshDownloadFile(file, detail, lang, job.season || 0, job.episode || 0),
     });
-    if (dl.size > MAX_DOC_BYTES) {
-      await edit(linkMsg(`⚠️ This file is ${fmtBytes(dl.size)} — too large for WhatsApp. Use the link:`));
+    if (dl.size > SHOW_MAX_BYTES) {
+      await edit(failMsg(`⚠️ This file is ${fmtBytes(dl.size)} — larger than ${fmtBytes(SHOW_MAX_BYTES)}. Pick a lower quality.`));
       return afterEpisode(conn, m, ctx, job);
     }
-    await edit(`📤 *Uploading to WhatsApp…*\n${head}\n\n✅ Downloaded ${fmtBytes(dl.size)} in ${fmtDuration(Math.max(1, Math.round(dl.ms / 1000)))} (⚡ ${(dl.speed / 1048576).toFixed(1)} MB/s)\n⏳ Uploading the document, please wait…`);
-    await react(conn, m, '📤');
+    sendPath = dl.path;
 
     const jpegThumbnail = await thumbFrom(detail.cover);
-    await conn.sendMessage(ctx.from, {
-      document: { url: dl.path },               // Baileys streams it from disk (no RAM buffer)
-      mimetype: 'video/mp4',
-      fileName,
-      caption: `✅ ${head}${detail.genres?.length ? `\n🏷 ${detail.genres.slice(0, 3).join(', ')}` : ''}${detail.rating ? ` · ⭐ ${detail.rating}` : ''}${foot()}`,
-      ...(jpegThumbnail ? { jpegThumbnail } : {}),
-    }, { quoted: m, mediaUploadTimeoutMs: 60 * 60_000 });
+    const sendDoc = async (docPath, name, caption) => {
+      await conn.sendMessage(ctx.from, {
+        document: { url: docPath },               // Baileys streams it from disk (no RAM buffer)
+        mimetype: 'video/mp4',
+        fileName: name,
+        caption,
+        ...(jpegThumbnail ? { jpegThumbnail } : {}),
+      }, { quoted: m, mediaUploadTimeoutMs: 60 * 60_000 });
+    };
 
-    if (SEND_SUBS && job.subtitle?.url) {
-      try {
-        const srt = await api.fetchBuffer(job.subtitle.url);
-        await conn.sendMessage(ctx.from, { document: srt, mimetype: 'application/x-subrip', fileName: fileName.replace(/\.mp4$/i, `.${job.subtitle.lang || 'en'}.srt`), caption: `📝 ${job.subtitle.name || 'English'} subtitle` }, { quoted: m });
-      } catch { /* subtitle is optional */ }
+    if (dl.size <= DIRECT_MAX_BYTES) {
+      // Small file — direct download, one document, fastest path.
+      await edit(`📤 *Uploading to WhatsApp…*\n${head}\n\n✅ Downloaded ${fmtBytes(dl.size)} in ${fmtDuration(Math.max(1, Math.round(dl.ms / 1000)))} (⚡ ${(dl.speed / 1048576).toFixed(1)} MB/s)\n⏳ Uploading the document, please wait…`);
+      await react(conn, m, '📤');
+      await sendDoc(sendPath, `${baseName}.mp4`, docCaption());
+      sent = true;
+    } else {
+      // Big file: up to 1.5 GB → first try to compress it inside the bot
+      // (same picture, fewer MBs). Over 1.5 GB compression is skipped — a
+      // full re-encode would never finish in its time budget, so the bot
+      // splits straight away. A failed/timeout compress also falls back
+      // to splitting, never keeping the user waiting.
+      if (dl.size <= BIG_SPLIT_BYTES) {
+        await edit(`🗜️ *Compressing…*\n${head}\n\nThe file is ${fmtBytes(dl.size)} — the bot is compressing it to fewer MBs (quality stays the same).`);
+        compPath = path.join(api.TMP_DIR, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-compressed.mp4`);
+        const comp = await compressFile(dl.path, compPath).catch(() => ({ ok: false, size: 0 }));
+        if (comp.ok && comp.size > 0 && comp.size < dl.size) {
+          await fs.promises.rm(dl.path, { force: true }).catch(() => {});
+          sendPath = compPath; compPath = null; // compressed file is now the send file
+          dl = { ...dl, size: comp.size };
+        } else {
+          await fs.promises.rm(compPath, { force: true }).catch(() => {});
+          compPath = null;
+        }
+      }
+      if (dl.size <= DIRECT_MAX_BYTES) {
+        await edit(`📤 *Uploading to WhatsApp…*\n${head}\n\n✅ Compressed to ${fmtBytes(dl.size)} — sending as one document…`);
+        await react(conn, m, '📤');
+        await sendDoc(sendPath, `${baseName}.mp4`, docCaption());
+        sent = true;
+      } else {
+        // Still big — split into playable parts (~500 MB, or ~1 GB for files
+        // over 1.5 GB, e.g. a 3 GB file → 3 parts), send one by one.
+        const partSize = dl.size > BIG_SPLIT_BYTES ? BIG_PART_BYTES : PART_BYTES;
+        await edit(`✂️ *Splitting into parts…*\n${head}\n\n${fmtBytes(dl.size)} is too big for one document — splitting into ~${fmtBytes(partSize)} parts…`);
+        const duration = await getDuration(sendPath);
+        const parts = duration > 0 ? await splitFile(sendPath, dl.size, duration) : null;
+        if (!parts) {
+          // Split needs the duration; without it, try the whole file as one
+          // document (WhatsApp allows up to 2 GB) instead of failing.
+          await edit(`📤 *Uploading to WhatsApp…*\n${head}\n\n⚠️ Could not split this file — sending it as one document instead…`);
+          await react(conn, m, '📤');
+          await sendDoc(sendPath, `${baseName}.mp4`, docCaption());
+          sent = true;
+        } else {
+          partPaths = parts.map((p) => p.path);
+          await react(conn, m, '📤');
+          for (let i = 0; i < parts.length; i++) {
+            const p = parts[i];
+            await edit(`📤 *Uploading Part ${i + 1} of ${parts.length}…*\n${head}\n\n📦 Part ${i + 1}: ${fmtBytes(p.size)}`);
+            await sendDoc(p.path, `${baseName} Part ${i + 1}.mp4`, docCaption(`\n📦 Part ${i + 1} of ${parts.length} · ${fmtBytes(p.size)}`));
+            await fs.promises.rm(p.path, { force: true }).catch(() => {});
+            partPaths = partPaths.filter((x) => x !== p.path);
+          }
+          sent = true;
+        }
+      }
     }
-    await edit(`✅ *Sent!*\n${head}`);
-    await react(conn, m, '✅');
+
+    if (sent) {
+      // Subtitles are offered, never auto-sent: the user picks a language.
+      const subs = (job.subtitles || []).filter((s) => s.url);
+      if (subs.length && !SEND_SUBS) {
+        const rows = subs.map((s, i) => `*${i + 1}.* 📝 ${s.name || s.lang || 'Subtitle'}`);
+        await ctx.sendMenu({ text: `📝 *Subtitles — ${detail.title}*\n\n${rows.join('\n')}\n\n💬 Reply with a number to get that subtitle, or ignore this message.${foot()}` }, 'movie:subs', { title: detail.title, subtitles: subs });
+      } else if (SEND_SUBS && job.subtitle?.url) {
+        try {
+          const srt = await api.fetchBuffer(job.subtitle.url);
+          await conn.sendMessage(ctx.from, { document: srt, mimetype: 'application/x-subrip', fileName: `${baseName}.${job.subtitle.lang || 'en'}.srt`, caption: `📝 ${job.subtitle.name || 'English'} subtitle` }, { quoted: m });
+        } catch { /* subtitle is optional */ }
+      }
+      await edit(`✅ *Sent!*\n${head}`);
+      await react(conn, m, '✅');
+    }
   } catch (err) {
     console.error('[movie] download/upload failed:', err?.message || err);
-    await edit(linkMsg(`⚠️ ${dl ? 'Upload to WhatsApp failed' : 'Download failed'} (${String(err?.message || 'unknown error').slice(0, 200)}). Use the link:`));
+    await edit(failMsg(`⚠️ ${dl ? 'Upload to WhatsApp failed' : 'Download failed'} (${String(err?.message || 'unknown error').slice(0, 200)}). Please try again later — the movie service is not responding right now.`));
     await react(conn, m, '⚠️');
   } finally {
-    if (dl?.path) fs.promises.rm(dl.path, { force: true }).catch(() => {});
+    // Crash-safe cleanup: every temp file is removed even on failure.
+    await Promise.all([dl?.path, compPath, sendPath, ...partPaths].filter(Boolean).map((p) => fs.promises.rm(p, { force: true }).catch(() => {})));
     release();
   }
   return afterEpisode(conn, m, ctx, job);
@@ -565,6 +773,21 @@ onReply('movie:quality', async (conn, mek, m, ctx, sel) => {
   return deliver(conn, m, ctx, { ...sel.data, files: undefined, file });
 });
 
+/** Subtitle menu (sent after the movie) — the user picks a language, the bot sends that .srt. */
+onReply('movie:subs', async (conn, mek, m, ctx, sel) => {
+  const sub = sel.num && sel.data.subtitles[sel.num - 1];
+  if (!sub) { await ctx.reply(`⚠️ Reply with a number from 1 to ${sel.data.subtitles.length}.`); return false; }
+  try {
+    await react(conn, m, '📝');
+    const srt = await api.fetchBuffer(sub.url);
+    await conn.sendMessage(ctx.from, { document: srt, mimetype: 'application/x-subrip', fileName: `${safeName(sel.data.title || 'subtitle')}.${sub.lang || 'en'}.srt`, caption: `📝 ${sub.name || sub.lang || 'Subtitle'}` }, { quoted: m });
+    return react(conn, m, '✅');
+  } catch {
+    await ctx.reply('❌ Could not download that subtitle. Please try again later.');
+    return false;
+  }
+});
+
 onReply('movie:next', async (conn, mek, m, ctx, sel) => {
   const d = sel.data;
   if (sel.num === 1) { sel.close(); return chooseQuality(conn, m, ctx, { ...d, ...d.next, next: undefined }); }
@@ -635,11 +858,11 @@ cmd({ pattern: 'movieapi', alias: ['mvkey', 'moviehealth'], desc: 'Movie API / p
   } catch (e) { L.push(`❌ ${e.message}`); }
   const free = await api.freeDiskBytes(require('os').tmpdir());
   L.push('', `💾 Free disk: ${Number.isFinite(free) ? fmtBytes(free) : 'unknown'} · Proxy: ${api.PROXY_BASE}`);
-  L.push(`📦 Max document: ${fmtBytes(MAX_DOC_BYTES)} · Parallel downloads: ${MAX_PARALLEL}`);
+  L.push(`📦 Show up to ${fmtBytes(SHOW_MAX_BYTES)} · Direct up to ${fmtBytes(DIRECT_MAX_BYTES)} · Parts ${fmtBytes(PART_BYTES)} (big files: ${fmtBytes(BIG_PART_BYTES)}) · Parallel downloads: ${MAX_PARALLEL}`);
   await ctx.reply(L.join('\n'));
 });
 
 // remove leftovers from crashes/restarts (files older than 6 h)
 api.cleanupTmp().catch(() => {});
 
-module.exports = { relevance, refine, norm, cleanTitle, refreshDownloadFile };
+module.exports = { relevance, refine, norm, cleanTitle, refreshDownloadFile, getDuration, compressFile, splitFile };
