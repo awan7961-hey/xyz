@@ -31,7 +31,7 @@ function metaLid(m) {
 cmd(
   {
     pattern: 'channeljid',
-    alias: ['chid', 'newsletterjid', 'channelid', 'jid', 'lid'],
+    alias: ['chid', 'chjid', 'newsletterjid', 'channelid', 'jid', 'lid'],
     desc: 'Channel ya Group ka JID aur LID nikale',
     category: 'tools',
     filename: __filename,

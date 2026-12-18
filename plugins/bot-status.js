@@ -111,6 +111,29 @@ async function requestPairCode(phoneNumber) {
 async function sendPairingResult(sock, jid, mek, m, phoneNumber) {
   const { code, serverName } = await requestPairCode(phoneNumber);
 
+  // 2026-12-18: private chat / self-DM fallback (Zahid's order — buttons never
+  // render in 1:1, so the code must go as plain text). TWO messages: first the
+  // pairing card, then the code ALONE in its own message so the user can copy
+  // it with one tap.
+  if (jid && !String(jid).endsWith('@g.us')) {
+    const card =
+      `╭━━━〔 🔐 *AWAN-MD PAIR CODE* 〕━━━┈⊷\n` +
+      `┃\n` +
+      `┃ 📱 *Number:* +${phoneNumber}\n` +
+      `┃ 🖥️ *Assigned:* ${serverName}\n` +
+      `┃\n` +
+      `┃ 🔑 *Pair code is in the next message — copy it from there.*\n` +
+      `┃\n` +
+      `┃ 📌 *How to link:*\n` +
+      `┃ Open WhatsApp > *Linked Devices* > *Link with phone number* > Enter the code *quickly* before it expires.\n` +
+      `┃\n` +
+      `╰━━━━━━━━━━━━━━━━━━━━━━━━┈⊷\n` +
+      `> *${BOT_NAME}* | *${OWNER_NAME}*`;
+    await sock.sendMessage(jid, { text: card }, { quoted: mek || m });
+    await sock.sendMessage(jid, { text: String(code) }, { quoted: mek || m });
+    return;
+  }
+
   const codeMsg =
     `╭━━━〔 🔐 *AWAN-MD PAIR CODE* 〕━━━┈⊷\n` +
     `┃\n` +
