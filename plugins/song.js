@@ -160,6 +160,7 @@ cmd({
 // Hidden: the actual download — run by a button tap (group) or a reply number (private).
 cmd({
   pattern: 'songdl',
+  category: CAT,
   dontAddCommandList: true,
   filename: __filename,
 }, async (conn, mek, m, ctx) => {

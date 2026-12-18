@@ -122,6 +122,7 @@ cmd({
   on: 'body',
   dontAddCommandList: true,
   pattern: 'menu-callback',
+  category: 'misc',
   filename: __filename,
 }, async (conn, mek, m, ctx) => {
   const hit = S.parseCallbackId((ctx.body || '').trim());

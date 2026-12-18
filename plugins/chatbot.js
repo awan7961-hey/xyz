@@ -1,10 +1,10 @@
-// plugins/chatbot.js — AI CHATBOT MODE
-//   .chatbot on   → private chat me aane wale HAR text message ka bot AI se jawab dega (bilkul chatbot ki tarah)
-//   .chatbot off  → band
+// plugins/chatbot.js — AI MODE
+//   .aimode on   → private chat me aane wale HAR text message ka bot AI se jawab dega (bilkul chatbot ki tarah)
+//   .aimode off  → band
 //   Sirf private chat (group / status / apne bheje messages / commands par nahi chalta).
 //   Is plugin ki API isi file me hai. Tez rakhne ke liye: keep-alive connection, chhoti memory, turant "typing…".
 //
-//   Note: bot ka mode "private" ho to doosron ke messages framework pehle hi rok deta hai — chatbot ke liye mode public rakho.
+//   Note: bot ka mode "private" ho to doosron ke messages framework pehle hi rok deta hai — AI mode ke liye mode public rakho.
 
 'use strict';
 
@@ -69,17 +69,17 @@ async function ask(jid, text) {
 
 // ─── On / off ────────────────────────────────────────────────────────────────
 cmd({
-  pattern: 'chatbot', alias: ['aimode', 'aichat', 'chatai'],
-  desc: 'AI chatbot mode on/off (private chat me har message ka AI jawab)', category: 'ai',
+  pattern: 'aimode', alias: ['aichat', 'chatai'],
+  desc: 'AI mode on/off (private chat me har message ka AI jawab)', category: 'ai',
   ownerOnly: true, filename: __filename,
 }, async (conn, mek, m, { args, reply, prefix, db }) => {
   const a = (args[0] || '').toLowerCase();
-  if (a === 'clear' || a === 'reset') { memory.clear(); return reply('🧹 Chatbot ki yaaddasht saaf.'); }
+  if (a === 'clear' || a === 'reset') { memory.clear(); return reply('🧹 AI Mode ki yaaddasht saaf.'); }
   if (a !== 'on' && a !== 'off') {
-    return reply(`🤖 *AI Chatbot*\n\n📊 Status: ${db.get('chatbot') ? 'ON ✅' : 'OFF ❌'}\n\n${prefix}chatbot on\n${prefix}chatbot off\n${prefix}chatbot clear`);
+    return reply(`🤖 *AI Mode*\n\n📊 Status: ${db.get('chatbot') ? 'ON ✅' : 'OFF ❌'}\n\n${prefix}aimode on\n${prefix}aimode off\n${prefix}aimode clear`);
   }
   db.set('chatbot', a === 'on');
-  await reply(`🤖 *AI Chatbot* ${a === 'on' ? 'ON ✅ — ab private chat ke har message ka jawab AI dega' : 'OFF ❌'}`);
+  await reply(`🤖 *AI Mode* ${a === 'on' ? 'ON ✅ — ab private chat ke har message ka jawab AI dega' : 'OFF ❌'}`);
 });
 
 // ─── Har message par (on: 'body') ────────────────────────────────────────────
@@ -97,7 +97,7 @@ cmd({ on: 'body', dontAddCommandList: true, filename: __filename }, async (sock,
     const answer = await ask(jid, text);
     await sock.sendMessage(jid, { text: answer });                      // seedha AI ka jawab, bina kisi sajawat ke
   } catch (err) {
-    console.error('[chatbot]', err.message);                            // user ko error nahi bhejte — chatbot chup rehta hai
+    console.error('[aimode]', err.message);                            // user ko error nahi bhejte — AI mode chup rehta hai
   } finally {
     sock.sendPresenceUpdate('paused', jid).catch(() => {});
   }
