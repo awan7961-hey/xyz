@@ -94,6 +94,75 @@ async function streamEpisode(url, slug) {
 
 const MAX_DOC_BYTES = 2 * 1024 * 1024 * 1024; // WhatsApp 2 GB document limit
 const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
+const LUMINA_ANIME = 'https://api.zukoxmd.my.id/api/v1/anime/search';
+// DOCUMENT THUMBNAIL (2026-12-18): the episode document had no thumbnail.
+// AnimeDL carries NO thumbnail field — verified live: search + stream
+// responses have only title/url/slug/episode/qualities/subtitles/servers/
+// navigation, and the anime-indo episode + series pages carry no poster
+// (og:image is empty). AniList GraphQL is 403 and Jikan is unreachable
+// from here, but LUMINA's anime search returns the same AniList cover
+// (s4.anilist.co) — verified live 2026-12-18. So the series poster comes
+// from LUMINA by anime title: the "original thumbnail" when no per-episode
+// thumbnail exists (per-episode posters do not exist for these episodes).
+
+function isJpeg(buf) {
+  return Buffer.isBuffer(buf) && buf.length > 50 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+}
+
+/** Resize raw image bytes to a small JPEG thumbnail (poster: fit inside 300x300). */
+async function processThumb(raw) {
+  try {
+    const sharp = require('sharp');
+    const out = await sharp(raw).resize(300, 300, { fit: 'inside' }).jpeg({ quality: 72 }).toBuffer();
+    if (isJpeg(out)) return out;
+  } catch (e) { console.error('[anime thumb] sharp fail:', e.message); }
+  try {
+    const jimpMod = require('jimp');
+    const Jimp = jimpMod.Jimp || jimpMod.default || jimpMod;
+    const img = await Jimp.read(raw);
+    if (typeof img.contain === 'function') img.contain(300, 300);
+    else if (typeof img.cover === 'function') img.cover(300, 300);
+    if (typeof img.quality === 'function') img.quality(72);
+    const out = await img.getBuffer(Jimp.MIME_JPEG || 'image/jpeg');
+    if (isJpeg(out)) return out;
+  } catch (e) { console.error('[anime thumb] jimp fail:', e.message); }
+  if (isJpeg(raw) && raw.length <= 150 * 1024) return raw;
+  return null;
+}
+
+/** Series poster URL for an anime title (LUMINA anime search, AniList cover). */
+async function getAnimeCover(animeTitle) {
+  try {
+    const { data } = await axios.get(LUMINA_ANIME, { params: { q: animeTitle }, timeout: 15000 });
+    const results = Array.isArray(data?.results) ? data.results : [];
+    if (!results.length) return '';
+    const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const want = norm(animeTitle);
+    const pick = results.find((r) => {
+      const t = norm(r.title), e = norm(r.english);
+      return (t && (t.includes(want) || want.includes(t))) || (e && (e.includes(want) || want.includes(e)));
+    }) || results[0];
+    return pick?.cover || '';
+  } catch (e) {
+    console.error('[anime] cover lookup fail:', e.message);
+    return '';
+  }
+}
+
+/** Download the series poster and return it as a JPEG thumbnail Buffer (or null). */
+async function fetchCoverThumb(animeTitle) {
+  const url = await getAnimeCover(animeTitle);
+  if (!url || !/^https?:\/\//i.test(url)) return null;
+  try {
+    const { data } = await axios.get(url, { responseType: 'arraybuffer', timeout: 20000, headers: { 'User-Agent': UA } });
+    const raw = Buffer.from(data || []);
+    if (!raw.length) return null;
+    return await processThumb(raw);
+  } catch (e) {
+    console.error('[anime] cover fetch fail:', e.message);
+    return null;
+  }
+}
 
 /** Pull the HLS master m3u8 URL out of a CEPAT player page. */
 function extractHlsUrl(html) {
@@ -260,9 +329,14 @@ onReply('anime:episode', async (conn, mek, m, ctx, sel) => {
     try {
       dl = await downloadEpisode(ep, quality);
       const fileName = `${String(ep.animeTitle || ep.title).replace(/[\\/:*?"<>|\r\n]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60) || 'anime'} Ep${ep.episode || ''} ${quality}.mp4`;
+      // Series poster as the document thumbnail (fail-soft: the file is
+      // still sent even if the cover cannot be fetched).
+      let jpegThumbnail = null;
+      try { jpegThumbnail = await fetchCoverThumb(ep.animeTitle || ep.title); } catch {}
       await conn.sendMessage(ctx.from, {
         document: { url: dl.path }, mimetype: 'video/mp4', fileName,
         caption: `✅ ${head}\n📦 ${(dl.size / 1024 / 1024).toFixed(1)} MB · sent as a document${foot()}`,
+        ...(jpegThumbnail?.length ? { jpegThumbnail } : {}),
       }, { quoted: m, mediaUploadTimeoutMs: 60 * 60_000 });
     } catch (e) {
       console.error('[anime] download failed:', e?.message || e);
@@ -296,4 +370,4 @@ cmd({ pattern: 'anime', alias: ['animes', 'animedl'], desc: 'Search anime episod
   }
 });
 
-module.exports = { searchAnime, streamEpisode, isUrl, shortTitle, extractHlsUrl, downloadEpisode };
+module.exports = { searchAnime, streamEpisode, isUrl, shortTitle, extractHlsUrl, downloadEpisode, getAnimeCover, fetchCoverThumb, processThumb };

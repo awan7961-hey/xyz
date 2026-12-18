@@ -1,14 +1,25 @@
-// plugins/drama.js — Drama & Cartoon Search + Downloader (ALL-APIS + Minato)
+// plugins/drama.js — Drama & Cartoon Search + Downloader (ZAHID-API + ALL-APIS + Minato)
 //
-// API CHANGE 2026-12-15 (user asked): video source is now ALL-APIS
-//   https://all-apis-sigma.vercel.app/api/video?q=<text>|?url=<youtube>
-//   -> { status, result: { title, video, quality: '360p', thumbnail, source } }
-//   FREE, no key. Live-tested 2026-12-15 19:1x PKT: ?q= and ?url= both 200.
-//   BUT the googlevideo URL it returns is IP-LOCKED (HTTP 403, 0 bytes from
-//   any other IP — live-tested twice). So the download tries ALL-APIS first
-//   and falls back to MINATO /api/download/ytmp4 (480p, verified working)
-//   whenever ALL-APIS fails. The old Lodearink /aio source is REMOVED — its
-//   omdown links are IP-locked the same way (403, proven 2026-12-15 18:44).
+// DOWNLOAD CHAIN 2026-12-18 (live-proven, in order):
+//   1) ZAHID-API (his own Render service) /api/ytdl?url=<youtube>&type=mp4&json=1
+//      -> { status, title, duration_seconds, size_bytes, download_url, stream_url }
+//      PROVEN LIVE 2026-12-18: Jhoom ep 10, full file 145,434,866 B in 23.4s,
+//      valid mp4 h264 1280x720, duration 2342s (39 min). /api/ytdownloader is the
+//      second attempt inside this step (same file, less metadata — title is just
+//      "YouTube Video", no size/duration). The bot fetches the API's own
+//      download_url (a direct file, not a googlevideo link).
+//   2) ALL-APIS /api/video?url=<youtube> -> googlevideo 360p link. Works in a
+//      browser, but IP-LOCKED on servers (HTTP 403 after redirect, 0 bytes —
+//      proven live 2026-12-18). Kept as a fallback: it works when the dyno IP
+//      is ever allowed.
+//   3) Minato /api/download/ytmp4 (480p). NOW REFUSES long videos:
+//      HTTP 200 { success:false, reason:"Max duration is 10 minutes" }
+//      (proven live 2026-12-18). Drama episodes are 35-45 min, so Minato is
+//      dead for drama/cartoon — kept only for short clips (<=10 min).
+//   WHY downloads failed before: ALL-APIS 403 (IP-lock) + Minato 10-min cap
+//   meant BOTH paths were dead for every drama/cartoon — video and document.
+//   The old Lodearink /aio source is REMOVED — its omdown links are IP-locked
+//   the same way (403, proven 2026-12-15 18:44).
 // UI is UNCHANGED (same location card, same Video 360p / Document 720p
 // buttons, same document-with-thumbnail send from download.js). If a video
 // is too big for a video message (>64MB) or the video send fails, it is
@@ -28,6 +39,7 @@ const { proto, generateWAMessageFromContent } = require('wahab-baileys');
 const ALLAPIS_BASE = 'https://all-apis-sigma.vercel.app/api/video';
 const MINATO_BASE = 'https://minato-api.onrender.com';
 const MINATO_KEY = 'minato'; // public docs default apikey (not a secret)
+const ZAHID_API = 'https://zahidapi.onrender.com'; // his own API (Render, pure scraping)
 const VIDEO_SEND_MAX_BYTES = 64 * 1024 * 1024; // over this -> document
 const UA =
   'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
@@ -135,6 +147,43 @@ function isMp4(buf) {
   return Buffer.isBuffer(buf) && buf.length > 1024 && buf.slice(4, 8).toString() === 'ftyp';
 }
 
+// ZAHID-API (his own Render service): /api/ytdl or /api/ytdownloader
+//   ?url=<youtube>&type=mp4&json=1 -> { status, title, duration_seconds,
+//   size_bytes, download_url, stream_url }. ytdl gives full metadata
+//   (real title, duration, size); ytdownloader gives the same file with
+//   less metadata. Returns the API's own download_url (a direct file).
+async function fetchZahidVideo(youtubeUrl) {
+  for (const ep of ['ytdl', 'ytdownloader']) {
+    try {
+      const { data } = await axios.get(`${ZAHID_API}/api/${ep}`, {
+        params: { url: youtubeUrl, type: 'mp4', json: 1 },
+        timeout: 60000,
+        headers: { 'User-Agent': UA, Accept: 'application/json' },
+      });
+      if (!data || data.status === false || !data.download_url) continue;
+      const size = Number(data.size_bytes) || 0;
+      if (size > dl.MAX_FILE) {
+        throw new Error(`File bohat badi (${(size / 1048576).toFixed(0)}MB, limit ${(dl.MAX_FILE / 1048576).toFixed(0)}MB)`);
+      }
+      const realTitle = data.title && data.title !== 'YouTube Video' ? data.title : '';
+      return {
+        url: data.download_url,
+        title: realTitle || 'AWAN_MD_Media',
+        // ytdl serves 720p (ffprobe-verified 1280x720 live 2026-12-18);
+        // ytdownloader's quality is unverified, so label it honestly.
+        quality: ep === 'ytdl' ? '720p' : 'MP4',
+        ext: 'mp4',
+        thumbUrl: '',
+        via: 'ZAHID-API',
+        duration: Number(data.duration_seconds) || 0,
+      };
+    } catch (e) {
+      console.error(`[drama] ZAHID-API ${ep} fail:`, e.message);
+    }
+  }
+  throw new Error('ZAHID-API se video link nahi mila.');
+}
+
 // ALL-APIS video: ?url=<youtube> -> { status, result: { title, video, quality, thumbnail, source } }
 // Also accepts ?q=<text> for search, but drama/cartoon always pass a YouTube URL
 // (yt-search already resolved the query to a video).
@@ -176,10 +225,19 @@ async function fetchMinatoVideo(youtubeUrl) {
   return { url, title: res.title || 'AWAN_MD_Media', quality: '480p', ext: 'mp4', thumbUrl: res.thumbnail || '', via: 'Minato' };
 }
 
-// Download with fallback: ALL-APIS first, Minato when it fails (403/IP-lock).
+// Download with fallback: ZAHID-API first, ALL-APIS next, Minato last.
 // Returns { media, buffer } where media carries the real quality + source.
 async function downloadVideoWithFallback(youtubeUrl) {
   let lastErr = null;
+  try {
+    const media = await fetchZahidVideo(youtubeUrl);
+    const buf = await dl.fetchBuffer(media.url, { maxBytes: dl.MAX_FILE, headers: { 'User-Agent': UA, Accept: '*/*' } });
+    if (!isMp4(buf)) throw new Error('ZAHID-API se video nahi mili.');
+    return { media, buffer: buf };
+  } catch (e) {
+    lastErr = e;
+    console.error('[drama] ZAHID-API fail, ALL-APIS fallback:', e.message);
+  }
   try {
     const media = await fetchAllApisVideo(youtubeUrl);
     const buf = await dl.fetchBuffer(media.url, { maxBytes: dl.MAX_FILE, headers: { 'User-Agent': UA, Accept: '*/*' } });
@@ -423,6 +481,7 @@ cmd({
   }
 });
 
+
 cmd({
   pattern: 'cartoon',
   desc: 'Search cartoon with video/document location card',
@@ -478,3 +537,5 @@ cmd({
     activeDownloads.delete(ctx.jid);
   }
 });
+
+module.exports = { fetchZahidVideo, fetchAllApisVideo, fetchMinatoVideo, downloadVideoWithFallback };
