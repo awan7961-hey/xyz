@@ -228,7 +228,7 @@ function formatFollowSummary(action, serverResults) {
     if (!s.ok || !s.result) { lines.push(`❌ ${s.name}: fail (${s.error || 'koi natija nahi'})`); continue; }
     const r = s.result;
     if (!r.status && !r.results?.length) { lines.push(`❌ ${s.name}: fail (${r.message || r.error || 'koi masla aaya'})`); continue; }
-    okServers++;
+    if (r.success > 0) okServers++;
     if (r.channel?.name && !channelName) channelName = r.channel.name;
     totalBots += r.total || 0;
     okBots += r.success || 0;
@@ -252,10 +252,11 @@ function formatFollowSummary(action, serverResults) {
       if (parts.length) detail = ` (${parts.join(', ')})`;
     }
     const failCount = r.failed || 0;
-    lines.push(`${failCount ? '⚠️' : '✅'} ${s.name}: ${r.success}/${r.total} bots${detail}${failCount ? `, fail ${failCount}` : ''}`);
+    const firstErr = (r.results || []).find((b) => !b.ok)?.error;
+    lines.push(`${failCount ? '⚠️' : '✅'} ${s.name}: ${r.success}/${r.total} bots${detail}${failCount ? `, fail ${failCount}${firstErr ? ` — wajah: ${firstErr}` : ''}` : ''}`);
   }
 
-  const head = `${a.icon} *${a.label} ho gaya*${channelName ? `\n📺 Channel: ${channelName}` : ''}`;
+  const head = `${a.icon} *${a.label} ${okBots ? 'ho gaya' : 'nahi hua'}*${channelName ? `\n📺 Channel: ${channelName}` : ''}`;
   const tail = `\n🤖 Total: ${okBots}/${totalBots} bots, ${okServers}/${serverResults.length} servers`;
   return `${head}\n\n${lines.join('\n')}${tail}`;
 }
